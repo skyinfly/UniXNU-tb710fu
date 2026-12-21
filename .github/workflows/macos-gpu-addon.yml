@@ -5,6 +5,8 @@ name: macos-gpu-addon
 # (AIR -> Mesa NIR -> Adreno 750 IR3 + PM4 + NativeAdrenoABI v2) and packs
 # it as an NGPUADD2 GPU addon for /Library/GPUBundles.
 on:
+  push:
+    branches: ['build/tb710fu-allfix']
   workflow_dispatch:
     inputs:
       publish:
@@ -23,7 +25,6 @@ env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
-  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
   UNIXNU_COMMIT: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
   MESA_COMMIT: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
   GPU_ADDON_BUDGET: 12582912
@@ -31,9 +32,29 @@ env:
 jobs:
   gpu-addon:
     name: macos27 NativeMetal V2 (A750, zero Vulkan)
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
+      - name: Select installed Xcode
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app || true
+          PICK=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            PICK="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            for cand in /Applications/Xcode_26*.app /Applications/Xcode_16*.app /Applications/Xcode.app; do
+              if [ -d "$cand/Contents/Developer" ]; then
+                PICK="$cand/Contents/Developer"
+              fi
+            done
+          fi
+          if [ -z "$PICK" ]; then
+            PICK="$(xcode-select -p)"
+          fi
+          echo "Selected DEVELOPER_DIR=$PICK"
+          echo "DEVELOPER_DIR=$PICK" >> "$GITHUB_ENV"
+
       - name: Check out TB710FU repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -62,11 +83,41 @@ jobs:
       - name: Install macOS build tools (llvm, bison, ninja, meson, rust 1.98.0)
         run: |
           set -euo pipefail
-          brew install llvm bison ninja
-          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          sudo mkdir -p /usr/local/opt/llvm /usr/local/bin
+          sudo chown -R "$(id -u):$(id -g)" /usr/local/opt/llvm
+          echo "Downloading prebuilt LLVM 20.1.7 for macOS x86_64..."
+          curl -fsSL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.7/LLVM-20.1.7-macOS-X64.tar.xz" \
+            | tar -xJf - --strip-components=1 -C /usr/local/opt/llvm
+          sudo ln -sfn /usr/local/opt/llvm/bin/llvm-objcopy /usr/local/bin/llvm-objcopy
+          echo "/usr/local/opt/llvm/bin" >> "$GITHUB_PATH"
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
+          export PATH="/usr/local/opt/llvm/bin:/usr/local/bin:$PATH"
+          if ! command -v ninja >/dev/null; then
+            curl -fsSL --retry 3 -o "${RUNNER_TEMP}/ninja-mac.zip" "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip"
+            unzip -qo "${RUNNER_TEMP}/ninja-mac.zip" -d "${RUNNER_TEMP}/ninja"
+            sudo install -m 0755 "${RUNNER_TEMP}/ninja/ninja" /usr/local/bin/ninja
+            rm -rf "${RUNNER_TEMP}/ninja-mac.zip" "${RUNNER_TEMP}/ninja"
+          fi
+          if ! bison --version 2>/dev/null | head -n1 | grep -Eq 'bison \(GNU Bison\) (3|4)\.'; then
+            echo "Building GNU bison 3.8.2..."
+            BISON_DIR="${RUNNER_TEMP}/bison-3.8.2"
+            mkdir -p "$BISON_DIR"
+            (curl -fsSL --retry 3 "https://ftpmirror.gnu.org/gnu/bison/bison-3.8.2.tar.xz" \
+              || curl -fsSL --retry 3 "https://mirrors.kernel.org/gnu/bison/bison-3.8.2.tar.xz") \
+              | tar -xJf - --strip-components=1 -C "$BISON_DIR"
+            (cd "$BISON_DIR" && ./configure --prefix=/usr/local --disable-nls --quiet && make -j4 -s && sudo make install -s)
+            rm -rf "$BISON_DIR"
+          fi
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
           python3 -m pip install --quiet -r .work/UniXNU/scripts/requirements-adreno-compiler.txt
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          bison --version | head -n1
+          ninja --version
+          llvm-objcopy --version | head -n1
           cargo +1.98.0 --version
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-version
@@ -78,7 +129,7 @@ jobs:
           path: |
             .work/mesa-src
             .work/mesa-compiler-macos27
-          key: mesa-compiler-arm64e-macos27-${{ env.MESA_COMMIT }}-a7xx-quirks-v2
+          key: mesa-compiler-arm64e-macos27-x64-${{ env.MESA_COMMIT }}-a7xx-quirks-v2
 
       - name: Build & audit arm64e NativeAdrenoMetalV2.bundle and NGPUADD2 addon
         run: |
@@ -92,7 +143,7 @@ jobs:
             --work .work/native-metal-v2-work
             --budget-bytes "${GPU_ADDON_BUDGET}"
           )
-          if [ "${{ inputs.publish }}" = "true" ]; then
+          if [ "${{ inputs.publish }}" != "false" ]; then
             args+=(--publish)
           fi
           python3 scripts/build-tb710fu-native-metal-v2.py "${args[@]}"
@@ -121,4 +172,4 @@ jobs:
             build/tb710fu-native-metal-v2/NativeAdrenoMetal.bundle.tar.gz
             build/tb710fu-native-metal-v2/report.json
           if-no-files-found: error
-          retention-days: 5
+          retention-days: 7

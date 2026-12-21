@@ -2922,6 +2922,7 @@ void keys_start(void)
                 memset(gPogoState.mmUsage, 0, sizeof(gPogoState.mmUsage));
                 memset(gPogoState.lastKbReport, 0, sizeof(gPogoState.lastKbReport));
                 gPogoState.trackId = -1;
+                gPogoState.clickAnchorId = -1;
                 gPogoState.touchHavePrev = false;
                 gPogoState.accX = gPogoState.accY = 0;
                 gPogoState.scrollValid = false;
@@ -3075,10 +3076,18 @@ void keys_start(void)
                                         if (gPogoState.btnRawCount >= 2u && gPogoState.btnCommitted != gPogoState.btnRaw) {
                                             const uint8_t prevB = gPogoState.btnCommitted;
                                             gPogoState.btnCommitted = gPogoState.btnRaw;
-                                            if (prevB == 0u && gPogoState.btnCommitted == 1u && activeCount >= 2u)
-                                                gPogoState.physClickIsRight = true;
-                                            else if (gPogoState.btnCommitted == 0u)
+                                            if (prevB == 0u && gPogoState.btnCommitted == 1u) {
+                                                if (activeCount >= 2u) {
+                                                    gPogoState.physClickIsRight = true;
+                                                    gPogoState.clickAnchorId = -1;
+                                                } else {
+                                                    gPogoState.physClickIsRight = false;
+                                                    gPogoState.clickAnchorId = (activeCount == 1u) ? actId[0] : -1;
+                                                }
+                                            } else if (gPogoState.btnCommitted == 0u) {
                                                 gPogoState.physClickIsRight = false;
+                                                gPogoState.clickAnchorId = -1;
+                                            }
                                         }
                                         uint8_t outButtons = gPogoState.btnCommitted;
                                         if (outButtons == 1u && gPogoState.physClickIsRight) outButtons = 2u;
@@ -3113,12 +3122,35 @@ void keys_start(void)
 
                                         int8_t dx = 0, dy = 0, wheel = 0;
                                         auto clamp8 = [](int32_t v) -> int8_t { return v > 127 ? 127 : (v < -127 ? -127 : (int8_t)v); };
-                                        if (activeCount == 1u) {
+                                        const bool leftHeld = (outButtons == 1u);
+                                        if (activeCount == 1u || (activeCount >= 2u && leftHeld)) {
                                             gPogoState.scrollValid = false;
                                             gPogoState.accScrollY = 0;
-                                            if (gPogoState.touchHavePrev && gPogoState.trackId == actId[0]) {
-                                                const int32_t rdx = actX[0] - gPogoState.touchPrevX;
-                                                const int32_t rdy = actY[0] - gPogoState.touchPrevY;
+                                            unsigned idx = 0u;
+                                            if (activeCount == 1u) {
+                                                if (leftHeld && gPogoState.clickAnchorId < 0)
+                                                    gPogoState.clickAnchorId = actId[0];
+                                            } else {
+                                                bool found = false;
+                                                for (unsigned f = 0u; f < activeCount; ++f) {
+                                                    if (actId[f] == gPogoState.trackId && actId[f] != gPogoState.clickAnchorId) {
+                                                        idx = f;
+                                                        found = true;
+                                                        break;
+                                                    }
+                                                }
+                                                if (!found) {
+                                                    for (unsigned f = 0u; f < activeCount; ++f) {
+                                                        if (actId[f] != gPogoState.clickAnchorId) {
+                                                            idx = f;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (gPogoState.touchHavePrev && gPogoState.trackId == actId[idx]) {
+                                                const int32_t rdx = actX[idx] - gPogoState.touchPrevX;
+                                                const int32_t rdy = actY[idx] - gPogoState.touchPrevY;
                                                 if (abs32(rdx) <= 450 && abs32(rdy) <= 450) {
                                                     const int32_t sx = gPogoState.accX + rdx * 2;
                                                     const int32_t sy = gPogoState.accY + rdy * 2;
@@ -3134,9 +3166,9 @@ void keys_start(void)
                                             } else {
                                                 gPogoState.accX = gPogoState.accY = 0;
                                             }
-                                            gPogoState.trackId = actId[0];
-                                            gPogoState.touchPrevX = actX[0];
-                                            gPogoState.touchPrevY = actY[0];
+                                            gPogoState.trackId = actId[idx];
+                                            gPogoState.touchPrevX = actX[idx];
+                                            gPogoState.touchPrevY = actY[idx];
                                             gPogoState.touchHavePrev = true;
                                         } else if (activeCount >= 2u) {
                                             gPogoState.touchHavePrev = false;
@@ -3159,6 +3191,7 @@ void keys_start(void)
                                         } else {
                                             gPogoState.touchHavePrev = false;
                                             gPogoState.trackId = -1;
+                                            gPogoState.clickAnchorId = -1;
                                             gPogoState.accX = gPogoState.accY = 0;
                                             gPogoState.scrollValid = false;
                                             gPogoState.accScrollY = 0;

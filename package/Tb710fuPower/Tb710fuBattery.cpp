@@ -25,6 +25,7 @@
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
@@ -229,6 +230,12 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (symbol) setPSProperty(symbol, value ? kOSBooleanTrue : kOSBooleanFalse);
         OSSafeReleaseNULL(symbol);
     }
+    void string(const char *key, const char *value) {
+        const OSSymbol *symbol = OSSymbol::withCString(key);
+        OSString *s = OSString::withCString(value);
+        if (symbol && s) setPSProperty(symbol, s);
+        OSSafeReleaseNULL(s); OSSafeReleaseNULL(symbol);
+    }
     void recordRaw() {
         static const int fields[7] = {BmCapacity, BmGauge1Remaining, BmGauge1Full, BmGauge2Remaining, BmGauge2Full, BmTemperature, BmCurrent};
         for (unsigned i = 0; i < 7; ++i) native_battery_raw[i] = (bm.valid >> fields[i]) & 1 ? bm.value[fields[i]] : -999999;
@@ -260,6 +267,9 @@ class Tb710fuBattery : public IOPMPowerSource {
         setTimeRemaining(s.charging ? (s.time_to_full_min >= 0 ? s.time_to_full_min : 0xffff)
                                     : (s.time_to_empty_min >= 0 ? s.time_to_empty_min : 0xffff));
         if (s.external_known && s.status_known) flag("FullyCharged", s.fully_charged);
+        string("Serial", "TB710FU000001");
+        string("BatterySerialNumber", "TB710FU000001");
+        number("NotChargingReason", 0);
         number("InstantAmperage", s.current_ma);
         setProperty("Tb710fuUsbInputVoltageMv", static_cast<uint32_t>(s.adapter_mv), 32);
         setProperty("Tb710fuUsbInputCurrentMa", static_cast<uint32_t>(s.adapter_ma), 32);
