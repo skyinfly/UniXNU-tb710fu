@@ -83,8 +83,8 @@ jobs:
           set -euo pipefail
           sudo mkdir -p /usr/local/opt/llvm /usr/local/bin
           sudo chown -R "$(id -u):$(id -g)" /usr/local/opt/llvm
-          echo "Downloading prebuilt LLVM 19.1.7 for macOS x86_64..."
-          curl -fsSL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
+          echo "Downloading prebuilt LLVM 20.1.7 for macOS x86_64..."
+          curl -fsSL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.7/LLVM-20.1.7-macOS-X64.tar.xz" \
             | tar -xJf - --strip-components=1 -C /usr/local/opt/llvm
           sudo ln -sfn /usr/local/opt/llvm /usr/local/opt/lld
           for bin in llvm-objcopy llvm-mc llvm-nm llvm-lib llvm-rc llvm-ar llvm-strip lld ld.lld lld-link; do
@@ -113,7 +113,8 @@ jobs:
           fi
           which clang cmake ninja unifdef llvm-objcopy lld
           clang --version
-          llvm-objcopy --version
+          llvm-objcopy --version | grep -q 'version 20\.1\.7'
+          llvm-objcopy --help | grep -q 'globalize-symbol'
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk macosx --show-sdk-version
