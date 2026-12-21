@@ -124,9 +124,19 @@ jobs:
               rm -rf "${RUNNER_TEMP}/ninja-mac.zip" "${RUNNER_TEMP}/ninja"
             fi
 
-            # 3. Put /usr/local/bin on PATH before prepending /usr/local/opt/bison/bin.
-            echo "/usr/local/bin" >> "$GITHUB_PATH"
-            export PATH="/usr/local/bin:$PATH"
+            # 3. Keep actions/setup-python ahead of /usr/local/bin (Homebrew Python 3.14 enforces PEP 668).
+            case ":$PATH:" in
+              *:/usr/local/bin:*) ;;
+              *)
+                sudo mkdir -p /usr/local/opt/tb-tools/bin
+                sudo ln -sfn /usr/local/bin/llvm-objcopy /usr/local/opt/tb-tools/bin/llvm-objcopy
+                if [ -x /usr/local/bin/ninja ]; then
+                  sudo ln -sfn /usr/local/bin/ninja /usr/local/opt/tb-tools/bin/ninja
+                fi
+                export PATH="/usr/local/opt/tb-tools/bin:$PATH"
+                echo "/usr/local/opt/tb-tools/bin" >> "$GITHUB_PATH"
+                ;;
+            esac
 
             # 4. Ensure GNU Bison 3+ (prebuilt relocatable Homebrew Sonoma x86_64 bottle).
             if ! bison --version 2>/dev/null | sed -n '1p' | grep -Eq 'bison \(GNU Bison\) (3|4)\.'; then
