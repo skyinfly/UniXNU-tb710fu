@@ -1,10 +1,12 @@
 name: macos-gpu-addon
 
-# Manual only: builds the zero-Vulkan / zero-Turnip / zero-m2v arm64e
+# Builds the zero-Vulkan / zero-Turnip / zero-m2v arm64e
 # NativeAdrenoMetalV2.bundle from the pinned UniXNU/NativeMetal driver
 # (AIR -> Mesa NIR -> Adreno 750 IR3 + PM4 + NativeAdrenoABI v2) and packs
 # it as an NGPUADD2 GPU addon for /Library/GPUBundles.
 on:
+  push:
+    branches: ['build/tb710fu-gpu']
   workflow_dispatch:
     inputs:
       publish:
@@ -23,7 +25,6 @@ env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
-  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
   UNIXNU_COMMIT: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
   MESA_COMMIT: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
   GPU_ADDON_BUDGET: 12582912
@@ -31,9 +32,29 @@ env:
 jobs:
   gpu-addon:
     name: macos27 NativeMetal V2 (A750, zero Vulkan)
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
+      - name: Select installed Xcode
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app || true
+          PICK=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            PICK="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            for cand in /Applications/Xcode_26*.app /Applications/Xcode_16*.app /Applications/Xcode.app; do
+              if [ -d "$cand/Contents/Developer" ]; then
+                PICK="$cand/Contents/Developer"
+              fi
+            done
+          fi
+          if [ -z "$PICK" ]; then
+            PICK="$(xcode-select -p)"
+          fi
+          echo "Selected DEVELOPER_DIR=$PICK"
+          echo "DEVELOPER_DIR=$PICK" >> "$GITHUB_ENV"
+
       - name: Check out TB710FU repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -59,17 +80,104 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Install macOS build tools (llvm, bison, ninja, meson, rust 1.98.0)
+      - name: Install macOS build tools (llvm-objcopy, bison, ninja, meson, rust 1.98.0)
         run: |
-          set -euo pipefail
-          brew install llvm bison ninja
-          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          python3 -m pip install --quiet -r .work/UniXNU/scripts/requirements-adreno-compiler.txt
-          rustup toolchain install 1.98.0 --profile minimal --component rust-src
-          cargo +1.98.0 --version
-          xcodebuild -version
-          xcrun --sdk macosx --show-sdk-version
+          LOG="${RUNNER_TEMP}/step7-tools.log"
+          set +e
+          (
+            set -euo pipefail
+            sudo mkdir -p /usr/local/bin
+
+            # 1. Locate preinstalled llvm-objcopy without shadowing Apple clang/ld in PATH.
+            LLVM_OBJCOPY="$(command -v llvm-objcopy || true)"
+            if [ -z "$LLVM_OBJCOPY" ]; then
+              for cand in \
+                /usr/local/opt/llvm@20/bin/llvm-objcopy \
+                /usr/local/opt/llvm/bin/llvm-objcopy \
+                /opt/homebrew/opt/llvm@20/bin/llvm-objcopy \
+                /opt/homebrew/opt/llvm/bin/llvm-objcopy; do
+                if [ -x "$cand" ]; then
+                  LLVM_OBJCOPY="$cand"
+                  break
+                fi
+              done
+            fi
+            if [ -z "$LLVM_OBJCOPY" ]; then
+              echo "Downloading prebuilt LLVM 20.1.7 for macOS x86_64 (for llvm-objcopy only)..."
+              sudo mkdir -p /usr/local/opt/llvm
+              sudo chown -R "$(id -u):$(id -g)" /usr/local/opt/llvm
+              curl -fsSL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.7/LLVM-20.1.7-macOS-X64.tar.xz" \
+                | tar -xJf - --strip-components=1 -C /usr/local/opt/llvm
+              LLVM_OBJCOPY="/usr/local/opt/llvm/bin/llvm-objcopy"
+            fi
+            test -x "$LLVM_OBJCOPY"
+            if [ "$LLVM_OBJCOPY" != "/usr/local/bin/llvm-objcopy" ]; then
+              sudo ln -sfn "$LLVM_OBJCOPY" /usr/local/bin/llvm-objcopy
+            fi
+
+            # 2. Ensure ninja is available.
+            if ! command -v ninja >/dev/null 2>&1; then
+              echo "Installing ninja 1.12.1..."
+              curl -fsSL --retry 3 -o "${RUNNER_TEMP}/ninja-mac.zip" "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip"
+              unzip -qo "${RUNNER_TEMP}/ninja-mac.zip" -d "${RUNNER_TEMP}/ninja"
+              sudo install -m 0755 "${RUNNER_TEMP}/ninja/ninja" /usr/local/bin/ninja
+              rm -rf "${RUNNER_TEMP}/ninja-mac.zip" "${RUNNER_TEMP}/ninja"
+            fi
+
+            # 3. Put /usr/local/bin on PATH before prepending /usr/local/opt/bison/bin.
+            echo "/usr/local/bin" >> "$GITHUB_PATH"
+            export PATH="/usr/local/bin:$PATH"
+
+            # 4. Ensure GNU Bison 3+ (prebuilt relocatable Homebrew Sonoma x86_64 bottle).
+            if ! bison --version 2>/dev/null | sed -n '1p' | grep -Eq 'bison \(GNU Bison\) (3|4)\.'; then
+              echo "Installing GNU bison 3.8.2 prebuilt bottle..."
+              BISON_SHA256="cadf52c2fd93ef340f01a36a8468b8725f5218ee6c62773b3838b8c01c862c9b"
+              curl -fsSL --retry 3 -H "Authorization: Bearer QQ==" \
+                "https://ghcr.io/v2/homebrew/core/bison/blobs/sha256:${BISON_SHA256}" \
+                -o "${RUNNER_TEMP}/bison-3.8.2.tar.gz"
+              echo "${BISON_SHA256}  ${RUNNER_TEMP}/bison-3.8.2.tar.gz" | shasum -a 256 -c -
+              sudo mkdir -p /usr/local/opt/bison
+              sudo tar -xzf "${RUNNER_TEMP}/bison-3.8.2.tar.gz" --strip-components=2 -C /usr/local/opt/bison
+              rm -f "${RUNNER_TEMP}/bison-3.8.2.tar.gz"
+              echo "/usr/local/opt/bison/bin" >> "$GITHUB_PATH"
+              export PATH="/usr/local/opt/bison/bin:$PATH"
+              export BISON_PKGDATADIR="/usr/local/opt/bison/share/bison"
+              echo "BISON_PKGDATADIR=/usr/local/opt/bison/share/bison" >> "$GITHUB_ENV"
+            fi
+
+            # 5. Locate or install rustup.
+            export PATH="$HOME/.cargo/bin:$PATH"
+            if ! command -v rustup >/dev/null 2>&1; then
+              if [ -x /usr/local/opt/rustup/bin/rustup ]; then
+                export PATH="/usr/local/opt/rustup/bin:$PATH"
+                echo "/usr/local/opt/rustup/bin" >> "$GITHUB_PATH"
+              else
+                echo "Installing rustup..."
+                curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+              fi
+            fi
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+            # 6. Install Python dependencies and Rust 1.98.0 toolchain.
+            python3 -m pip install --quiet -r .work/UniXNU/scripts/requirements-adreno-compiler.txt
+            rustup toolchain install 1.98.0 --profile minimal --component rust-src
+
+            # 7. Verify installed versions (avoid head -n1 SIGPIPE under pipefail).
+            which bison ninja meson llvm-objcopy clang rustup
+            bison --version | sed -n '1p'
+            ninja --version
+            meson --version
+            llvm-objcopy --version | sed -n '1p'
+            cargo +1.98.0 --version
+            xcodebuild -version
+            xcrun --sdk macosx --show-sdk-version
+          ) 2>&1 | tee "$LOG"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::Install tools failed (rc=${rc}): $(tail -n 25 "$LOG" | tr '\r\n' '  ' | cut -c1-1400)"
+            exit "$rc"
+          fi
 
       - name: Restore cached arm64e Mesa compiler-only archives
         id: cache-mesa
@@ -78,26 +186,36 @@ jobs:
           path: |
             .work/mesa-src
             .work/mesa-compiler-macos27
-          key: mesa-compiler-arm64e-macos27-${{ env.MESA_COMMIT }}-a7xx-quirks-v2
+          key: mesa-compiler-arm64e-macos27-x64-${{ env.MESA_COMMIT }}-a7xx-quirks-v2
 
       - name: Build & audit arm64e NativeAdrenoMetalV2.bundle and NGPUADD2 addon
         run: |
-          set -euo pipefail
-          args=(
-            --source external/NativeMetal
-            --framework .work/UniXNU
-            --mesa-src .work/mesa-src
-            --mesa-build .work/mesa-compiler-macos27
-            --out build/tb710fu-native-metal-v2
-            --work .work/native-metal-v2-work
-            --budget-bytes "${GPU_ADDON_BUDGET}"
-          )
-          if [ "${{ inputs.publish }}" = "true" ]; then
-            args+=(--publish)
+          LOG="${RUNNER_TEMP}/step9-gpu-build.log"
+          set +e
+          (
+            set -euo pipefail
+            args=(
+              --source external/NativeMetal
+              --framework .work/UniXNU
+              --mesa-src .work/mesa-src
+              --mesa-build .work/mesa-compiler-macos27
+              --out build/tb710fu-native-metal-v2
+              --work .work/native-metal-v2-work
+              --budget-bytes "${GPU_ADDON_BUDGET}"
+            )
+            if [ "${{ inputs.publish }}" != "false" ]; then
+              args+=(--publish)
+            fi
+            python3 scripts/build-tb710fu-native-metal-v2.py "${args[@]}"
+            tar -czf build/tb710fu-native-metal-v2/NativeAdrenoMetal.bundle.tar.gz \
+              -C build/tb710fu-native-metal-v2 NativeAdrenoMetal.bundle
+          ) 2>&1 | tee "$LOG"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::GPU addon build failed (rc=${rc}): $(tail -n 25 "$LOG" | tr '\r\n' '  ' | cut -c1-1400)"
+            exit "$rc"
           fi
-          python3 scripts/build-tb710fu-native-metal-v2.py "${args[@]}"
-          tar -czf build/tb710fu-native-metal-v2/NativeAdrenoMetal.bundle.tar.gz \
-            -C build/tb710fu-native-metal-v2 NativeAdrenoMetal.bundle
 
       - name: Step summary
         run: |
@@ -121,4 +239,4 @@ jobs:
             build/tb710fu-native-metal-v2/NativeAdrenoMetal.bundle.tar.gz
             build/tb710fu-native-metal-v2/report.json
           if-no-files-found: error
-          retention-days: 5
+          retention-days: 7
