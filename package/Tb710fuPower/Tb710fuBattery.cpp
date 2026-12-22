@@ -256,6 +256,7 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (s.external_known) {
             setExternalConnected(s.external);
             setExternalChargeCapable(s.external);
+            flag("AppleRawExternalConnected", s.external);
         }
         if (s.external_known && s.status_known) setIsCharging(s.charging);
         setAtCriticalLevel(s.critical);
