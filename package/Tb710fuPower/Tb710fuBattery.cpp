@@ -231,7 +231,7 @@ class Tb710fuBattery : public IOPMPowerSource {
     }
     void string(const char *key, const char *value) {
         const OSSymbol *symbol = OSSymbol::withCString(key);
-        const OSString *str = OSString::withCString(value);
+        OSString *str = OSString::withCString(value);
         if (symbol && str) setPSProperty(symbol, str);
         OSSafeReleaseNULL(str); OSSafeReleaseNULL(symbol);
     }

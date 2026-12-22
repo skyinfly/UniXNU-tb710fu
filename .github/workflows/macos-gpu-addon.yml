@@ -5,8 +5,6 @@ name: macos-gpu-addon
 # (AIR -> Mesa NIR -> Adreno 750 IR3 + PM4 + NativeAdrenoABI v2) and packs
 # it as an NGPUADD2 GPU addon for /Library/GPUBundles.
 on:
-  push:
-    branches: ['build/tb710fu-pl298']
   workflow_dispatch:
     inputs:
       publish:

@@ -1,5 +1,7 @@
 name: TB710FU macOS 27 kernel
 on:
+  push:
+    branches: ['build/tb710fu-pl298']
   workflow_dispatch:
     inputs:
       stage:
