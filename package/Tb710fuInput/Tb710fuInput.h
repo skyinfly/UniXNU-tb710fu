@@ -77,6 +77,8 @@ void tb710fu_pen_set(int enabled);
 int tb710fu_pogo_get(void);
 void tb710fu_pogo_set(int enabled);
 int tb710fu_pogo_attached_get(void);
+int tb710fu_pogo_scroll_step_get(void);
+void tb710fu_pogo_scroll_step_set(int step);
 
 /* COM5 diagnostic report for touch and hardware keys. */
 void tb710fu_input_report(void);

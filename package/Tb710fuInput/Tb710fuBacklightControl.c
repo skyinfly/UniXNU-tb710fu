@@ -153,3 +153,20 @@ static int pogo_attached_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pogo_attached,
     CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, pogo_attached_sysctl, "I", "TB710FU Pogo keyboard plug sensor GPIO81 (1=attached 0=detached -1=unmapped)");
+
+static int pogo_scroll_step_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    int val = tb710fu_pogo_scroll_step_get();
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    tb710fu_pogo_scroll_step_set(val);
+    return 0;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pogo_scroll_step,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, pogo_scroll_step_sysctl, "I",
+    "TB710FU Pogo touchpad 2-finger scroll raw-unit step (10..400, larger=slower, default 110)");
