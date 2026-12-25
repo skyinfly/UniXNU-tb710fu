@@ -66,6 +66,14 @@ jobs:
           fi
           echo "Selected DEVELOPER_DIR=$PICK"
           echo "DEVELOPER_DIR=$PICK" >> "$GITHUB_ENV"
+      - name: Checkout the locked XnuPrelink revision
+        run: |
+          set -euo pipefail
+          revision=$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["xnu_prelink"]["commit"])')
+          rm -rf .work/XnuPrelink
+          git clone https://github.com/UniXNU/XnuPrelink.git .work/XnuPrelink
+          git -C .work/XnuPrelink checkout -q "$revision"
+          test "$(git -C .work/XnuPrelink rev-parse HEAD)" = "$revision"
       - name: Validate macOS profile and source locks
         run: python3 tools/ci_kernel.py configure
       - name: Exercise the actual CDC protocol, hardware predicates and DWC3 core
@@ -143,15 +151,6 @@ jobs:
         run: python3 tools/ci_cache.py key --github-output "$GITHUB_OUTPUT"
       - name: Initialize the pinned UFS and Adreno740 interface submodules
         run: git -C .work/UniXNU submodule update --init --depth 1 -- kits/VerifiedRoot drivers/VirtioMmioBlock drivers/RamBlock drivers/AppleKeyStoreState drivers/SoftwareAES drivers/GopFramebuffer drivers/Adreno740 drivers/AdrenoMetal kits/ArmSmmu4K kits/AdrenoFirmware kits/AdrenoPM4
-      - name: Checkout the locked XnuPrelink revision
-        run: |
-          set -euo pipefail
-          revision=$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["xnu_prelink"]["commit"])')
-          git -C .work/UniXNU submodule update --init -- kits/XnuPrelink
-          git -C .work/UniXNU/kits/XnuPrelink fetch origin main
-          git -C .work/UniXNU/kits/XnuPrelink checkout -q "$revision"
-          test "$(git -C .work/UniXNU/kits/XnuPrelink rev-parse HEAD)" = "$revision"
-          test "$(git -C .work/UniXNU rev-parse HEAD)" = "$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["unixnu"]["commit"])')"
       # No restore-keys: an object tree produced by a different patch series must never
       # be reused, and the key is the whole input manifest.  Each cache is independent so
       # a patch edit only costs the XNU compile and keeps the pinned source checkouts.
