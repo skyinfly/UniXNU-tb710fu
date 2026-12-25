@@ -10,7 +10,7 @@ on:
         options: [prelink, native, ufs-source, ufs-bridges, ufs-integrated]
         default: prelink
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: tb710fu-macos-cloud-${{ github.ref_name }}
   cancel-in-progress: false
