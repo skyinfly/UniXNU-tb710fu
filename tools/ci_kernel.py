@@ -136,6 +136,9 @@ def main():
     work = source / 'out/tb710fu' / PROFILE / 'tb710fu_macos'
     driver = [sys.executable, str(source / 'unixnu')]
     common = ['-D', str(ROOT), '--os', PROFILE]
+    xnu_prelink = ROOT / '.work/XnuPrelink'
+    if xnu_prelink.is_dir():
+        common.extend(['--local-module', f'kit:XnuPrelink={xnu_prelink}'])
     if args.mode == 'collect':
         resolved = ROOT / '.work/resolved-work.txt'
         if resolved.is_file():

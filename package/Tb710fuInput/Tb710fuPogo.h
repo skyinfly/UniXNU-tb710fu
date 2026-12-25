@@ -102,6 +102,7 @@ struct tb710fu_pogo_state {
     uint16_t mmUsage[2];
     uint8_t lastKbReport[8];
     int8_t trackId;
+    int8_t clickAnchorId;
     bool touchHavePrev;
     int32_t touchPrevX;
     int32_t touchPrevY;
@@ -626,6 +627,7 @@ static inline bool pogo_init(struct tb710fu_pogo_state *st)
 {
     memset(st, 0, sizeof(*st));
     st->trackId = -1;
+    st->clickAnchorId = -1;
     if (!map_region(TB710FU_TLMM_BASE + (uint64_t)TB710FU_GPIO_POGO_TX * TB710FU_TLMM_GPIO_STRIDE,
                     TB710FU_TLMM_GPIO_STRIDE, st->txPin) ||
         !map_region(TB710FU_TLMM_BASE + (uint64_t)TB710FU_GPIO_POGO_RX * TB710FU_TLMM_GPIO_STRIDE,
