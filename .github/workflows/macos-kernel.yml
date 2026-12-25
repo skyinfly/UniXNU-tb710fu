@@ -147,10 +147,11 @@ jobs:
         run: |
           set -euo pipefail
           revision=$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["xnu_prelink"]["commit"])')
-            # The locked revision is an ancestor of the current upstream main
-            # branch, but is no longer advertised as a standalone ref.
-            git -C .work/UniXNU/kits/XnuPrelink fetch --unshallow origin main
+          git -C .work/UniXNU submodule update --init -- kits/XnuPrelink
+          git -C .work/UniXNU/kits/XnuPrelink fetch origin main
           git -C .work/UniXNU/kits/XnuPrelink checkout -q "$revision"
+          test "$(git -C .work/UniXNU/kits/XnuPrelink rev-parse HEAD)" = "$revision"
+          test "$(git -C .work/UniXNU rev-parse HEAD)" = "$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["unixnu"]["commit"])')"
       # No restore-keys: an object tree produced by a different patch series must never
       # be reused, and the key is the whole input manifest.  Each cache is independent so
       # a patch edit only costs the XNU compile and keeps the pinned source checkouts.
