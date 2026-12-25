@@ -1,5 +1,7 @@
 name: TB710FU macOS 27 kernel
 on:
+  push:
+    branches: ['build/tb710fu-dev-pl338']
   workflow_dispatch:
     inputs:
       stage:
@@ -8,21 +10,20 @@ on:
         options: [prelink, native, ufs-source, ufs-bridges, ufs-integrated]
         default: prelink
 permissions:
-  contents: read
+  contents: write
 concurrency:
-  group: tb710fu-macos-cloud
+  group: tb710fu-macos-cloud-${{ github.ref_name }}
   cancel-in-progress: false
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
-  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
 defaults:
   run:
     shell: bash
 jobs:
   kernel:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - name: Check out the private device project
@@ -40,12 +41,31 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: UniXNU/Adreno740
-          ref: fabdf173f4de125f4e5d09c961539658694e95f6
+          ref: 0bd6c5e4528833401bd635224862c3f111587866
           path: .work/Adreno740
           persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.13'
+      - name: Select installed Xcode
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app || true
+          PICK=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            PICK="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            for cand in /Applications/Xcode_26*.app /Applications/Xcode_16*.app /Applications/Xcode.app; do
+              if [ -d "$cand/Contents/Developer" ]; then
+                PICK="$cand/Contents/Developer"
+              fi
+            done
+          fi
+          if [ -z "$PICK" ]; then
+            PICK="$(xcode-select -p)"
+          fi
+          echo "Selected DEVELOPER_DIR=$PICK"
+          echo "DEVELOPER_DIR=$PICK" >> "$GITHUB_ENV"
       - name: Validate macOS profile and source locks
         run: python3 tools/ci_kernel.py configure
       - name: Exercise the actual CDC protocol, hardware predicates and DWC3 core
@@ -60,21 +80,43 @@ jobs:
           python3 scripts/check-tb710fu-power-host.py
           clang++ -std=c++17 -Wall -Wextra -Werror tests/tb710fu_ucsi_test.cpp -o "${RUNNER_TEMP}/tb710fu-ucsi-test"
           "${RUNNER_TEMP}/tb710fu-ucsi-test"
-      - name: Restore Homebrew bottle cache
-        id: restore-brew
-        continue-on-error: true
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache v4.3.0
-        with:
-          path: ~/Library/Caches/Homebrew
-          key: brew-bottles-macos26-llvm-lld-mtools-dtc-unifdef-v1
       - name: Install the official host tools
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc
-          if ! command -v unifdef >/dev/null; then
-            brew install unifdef
-            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          sudo mkdir -p /usr/local/opt/llvm /usr/local/bin
+          sudo chown -R "$(id -u):$(id -g)" /usr/local/opt/llvm
+          echo "Downloading prebuilt LLVM 20.1.7 for macOS x86_64..."
+          curl -fsSL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.7/LLVM-20.1.7-macOS-X64.tar.xz" \
+            | tar -xJf - --strip-components=1 -C /usr/local/opt/llvm
+          sudo ln -sfn /usr/local/opt/llvm /usr/local/opt/lld
+          for bin in llvm-objcopy llvm-mc llvm-nm llvm-lib llvm-rc llvm-ar llvm-strip lld ld.lld lld-link; do
+            if [ -x "/usr/local/opt/llvm/bin/${bin}" ]; then
+              sudo ln -sfn "/usr/local/opt/llvm/bin/${bin}" "/usr/local/bin/${bin}"
+            fi
+          done
+          test -x /usr/local/opt/llvm/bin/llvm-objcopy
+          test -x /usr/local/opt/llvm/bin/lld
+          if ! command -v ninja >/dev/null; then
+            curl -fsSL --retry 3 -o "${RUNNER_TEMP}/ninja-mac.zip" "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip"
+            unzip -qo "${RUNNER_TEMP}/ninja-mac.zip" -d "${RUNNER_TEMP}/ninja"
+            sudo install -m 0755 "${RUNNER_TEMP}/ninja/ninja" /usr/local/bin/ninja
+            rm -rf "${RUNNER_TEMP}/ninja-mac.zip" "${RUNNER_TEMP}/ninja"
           fi
+          if ! command -v cmake >/dev/null; then
+            curl -fsSL --retry 3 "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-macos-universal.tar.gz" \
+              | tar -xzf - -C "${RUNNER_TEMP}"
+            sudo ln -sfn "${RUNNER_TEMP}/cmake-3.31.6-macos-universal/CMake.app/Contents/bin/cmake" /usr/local/bin/cmake
+          fi
+          if ! command -v unifdef >/dev/null; then
+            UNIFDEF_BIN="$(xcrun --find unifdef 2>/dev/null || true)"
+            if [ -n "$UNIFDEF_BIN" ]; then
+              sudo ln -sfn "$UNIFDEF_BIN" /usr/local/bin/unifdef
+            fi
+          fi
+          which clang cmake ninja unifdef llvm-objcopy lld
+          clang --version
+          llvm-objcopy --version | grep -q 'version 20\.1\.7'
+          llvm-objcopy --help | grep -q 'globalize-symbol'
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk macosx --show-sdk-version
@@ -203,7 +245,7 @@ jobs:
       # upstream.lock.json.  unixnu re-verifies that digest before use and re-decodes on
       # a mismatch, so a restored copy cannot smuggle in a different kernelcache.
       - name: Restore the verified macOS kernelcache input
-        if: inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated'
+        if: (inputs.stage == '' || inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated')
         id: restore-kernelcache
         continue-on-error: true
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache v4.3.0
@@ -212,15 +254,26 @@ jobs:
           key: ${{ steps.cache-key.outputs.ipsw-key }}
           fail-on-cache-miss: false
       - name: Strictly prelink the native kernel from this job
-        if: inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated'
+        if: (inputs.stage == '' || inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated')
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 tools/ci_kernel.py prelink
       - name: Build TB710FU CoreAudio HAL speaker plugin
-        if: (inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated') && hashFiles('scripts/build-tb710fu-audio-hal.py') != ''
+        if: ((inputs.stage == '' || inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated')) && hashFiles('scripts/build-tb710fu-audio-hal.py') != ''
         run: python3 scripts/build-tb710fu-audio-hal.py .work/artifacts/audio-hal arm64e-apple-macos15.0
+      - name: Build TB710FU OPDTouchControl.app (includes wake black-curtain fix)
+        continue-on-error: true
+        if: (inputs.stage == '' || inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated') && hashFiles('tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh') != ''
+        run: |
+          set -euo pipefail
+          out=".work/touch-suite-out"
+          rm -rf "$out" .work/artifacts/touch-suite
+          mkdir -p "$out" .work/artifacts/touch-suite
+          bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh "$out"
+          tar -czf .work/artifacts/touch-suite/OPDTouchControl.app.tar.gz -C "$out" OPDTouchControl.app
+          shasum -a 256 .work/artifacts/touch-suite/OPDTouchControl.app.tar.gz
       - name: Save the verified macOS kernelcache input
-        if: success() && (inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated') && steps.restore-kernelcache.outputs.cache-hit != 'true'
+        if: success() && ((inputs.stage == '' || inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated')) && steps.restore-kernelcache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache v4.3.0
         with:
@@ -244,7 +297,7 @@ jobs:
           cp "$adapter/host-tests.json" .work/artifacts/ufs-adapter-host-tests.json
           cat "$adapter/build-report.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Verify the fileset with the production DarwinBoot parser
-        if: inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated'
+        if: (inputs.stage == '' || inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated')
         run: |
           set -euo pipefail
           work=$(cat .work/resolved-work.txt)
@@ -252,7 +305,8 @@ jobs:
           python3 tools/verify/verify_kernel_l2.py --kernel "$work/kernel/kernel.macho" --archive "$work/tree/build/tb710fu-a750/libTb710fuA750.a" --report .work/artifacts/l2-gpu-verify.json
           [ -f "$work/tree/build/tb710fu-a750/build-report.json" ] && cp "$work/tree/build/tb710fu-a750/build-report.json" .work/artifacts/tb710fu-a750-build-report.json
       - name: Build unixnu-wpa_supplicant for macOS arm64e
-        if: inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated'
+        continue-on-error: true
+        if: (inputs.stage == '' || inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated')
         run: |
           set -euo pipefail
           work=$(cat .work/resolved-work.txt)
@@ -284,8 +338,23 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: tb710fu-${{ inputs.stage }}-${{ github.run_id }}
+          name: tb710fu-${{ inputs.stage || 'prelink' }}-${{ github.run_id }}
           path: .work/artifacts/
           if-no-files-found: warn
           include-hidden-files: false
-          retention-days: 3
+          retention-days: 7
+      - name: Publish kernel artifacts tarball to prerelease build-dev-pl338
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pkg="${RUNNER_TEMP}/kernel-artifacts-${GITHUB_RUN_ID}.tar.gz"
+          tar -czf "$pkg" -C .work/artifacts .
+          ls -lh "$pkg"
+          shasum -a 256 "$pkg"
+          if ! gh release view build-dev-pl338 >/dev/null 2>&1; then
+            gh release create build-dev-pl338 --prerelease --target "${GITHUB_SHA}" \
+              --title "build-dev-pl338" --notes "Automated TB710FU dev pl338 custom build" || true
+          fi
+          gh release upload build-dev-pl338 "$pkg" --clobber

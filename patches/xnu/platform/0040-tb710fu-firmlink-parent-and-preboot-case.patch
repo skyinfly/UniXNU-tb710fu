@@ -1,0 +1,139 @@
+Subject: [PATCH] tb710fu: preserve cross-device firmlink parent IDs and Preboot case
+
+On macOS 27.3, LaunchServices (_LSAliasAddNode) stores app locations as
+NSURL bookmarks built by CoreServicesInternal via ATTR_CMN_PARENTID ->
+fsgetpath(dev, parentid). Because UniXNU mounts /System/Volumes/Data from a
+separate APFS container and cross-device firmlinks have different fsids from
+the root SystemOS union, vattr_get_alt_data() skipped replacing va_parentid,
+causing /Applications/*.app to resolve to /System/Volumes/Data/Applications/*
+and fail ATXAppDisplayIdentifiers allowlist checks in Apps.app.
+
+Tag cross-device firmlink parent IDs pointing into the root SystemOS volume
+with bit 62 in ATTR_CMN_PARENTID, and redirect bit-62 lookups in
+vnode_getfromid(), vfs_getbyid(), and vfs_getrealpath_with_vp() to the root
+volume without setting MNT_EXT_ROOT_DATA_VOL or merging dev_t.
+
+Also rename /private/var/ngpu/preboot to /private/var/ngpu/Preboot (capital
+P) before bindfs-mounting /System/Volumes/Preboot so Safari.app resolves to
+/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app instead
+of lowercase /System/Volumes/preboot/... and passes ATXAppDisplayIdentifiers.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9061,15 +9061,25 @@
+ static void
+ native_owner_macos_cryptex_view(proc_t p, user_addr_t scratch)
+ {
+-	static const char *const points[] = {"/private/var/ngpu/preboot/Cryptexes/OS/System/", "/private/var/ngpu/preboot/Cryptexes/OS/usr/"};
++	static const char old_preboot[] = "/private/var/ngpu/preboot";
++	static const char new_preboot[] = "/private/var/ngpu/Preboot";
++	static const char *const points[] = {"/private/var/ngpu/Preboot/Cryptexes/OS/System/", "/private/var/ngpu/Preboot/Cryptexes/OS/usr/"};
++	struct rename_args ra = {.from = scratch + 0x100, .to = scratch + 0x140};
++	int32_t rres = 0;
+ 	vnode_t probe = NULLVP;
+ 	int error = 0;
++	if (copyout(old_preboot, ra.from, sizeof(old_preboot)) == 0 &&
++	    copyout(new_preboot, ra.to, sizeof(new_preboot)) == 0) {
++		int rerr = rename(p, &ra, &rres);
++		if (rerr != 0 && rerr != ENOENT)
++			printf("owner Data: rename preboot -> Preboot status %d\n", rerr);
++	}
+ 	for (size_t i = 0; i < sizeof(points) / sizeof(points[0]) && !error; ++i) {
+ 		error = native_gpu_addon_parents(p, scratch, points[i]);
+ 	}
+ 	if (!error) {
+ 		native_cryptex_os_stage = 1;
+-		error = native_cryptex_os_bind(p, scratch, "/private/var/ngpu/preboot", "/System/Volumes/Preboot", MNT_UNION);
++		error = native_cryptex_os_bind(p, scratch, "/private/var/ngpu/Preboot", "/System/Volumes/Preboot", MNT_UNION);
+ 	}
+ 	if (!error) {
+ 		native_cryptex_os_stage = 2;
+@@ -9363,7 +9373,7 @@
+ 	int32_t result = 0;
+ 	int error = native_cryptex_os_stage >= 2 ? 0 : ENOENT;
+ 	_Static_assert(sizeof(NATIVE_OWNER_APP_CRYPTEX_POINT) <= 0x40, "mount point overlaps the device path");
+-	if (!error) error = native_gpu_addon_parents(p, scratch, "/private/var/ngpu/preboot/Cryptexes/App/");
++	if (!error) error = native_gpu_addon_parents(p, scratch, "/private/var/ngpu/Preboot/Cryptexes/App/");
+ 	if (error) goto done;
+ 	native_owner_app_cryptex_stage = 1;
+ 	if (!native_verified_block_volume_device(XNU_OWNER_APP_VOLUME_UUID, &selected, device_path, sizeof(device_path))) {
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -2637,10 +2637,19 @@
+ 			VATTR_WANTED(&lva, va_fsid);
+ 			if (vnode_getattr(dvp, &lva, ctx) == 0 &&
+ 			    VATTR_IS_SUPPORTED(&lva, va_parentid) &&
+-			    VATTR_IS_SUPPORTED(&lva, va_fsid) &&
+-			    (lva.va_fsid == (uint32_t)vp->v_mount->mnt_vfsstat.f_fsid.val[0])) {
+-				vap->va_parentid = lva.va_parentid;
+-				VATTR_SET_SUPPORTED(vap, va_parentid);
++			    VATTR_IS_SUPPORTED(&lva, va_fsid)) {
++				if (lva.va_fsid == (uint32_t)vp->v_mount->mnt_vfsstat.f_fsid.val[0]) {
++					vap->va_parentid = lva.va_parentid;
++					VATTR_SET_SUPPORTED(vap, va_parentid);
++#if XNU_TARGET_OS_OSX
++				} else if ((alp->commonattr & ATTR_CMN_PARENTID) &&
++				    rootvnode != NULLVP && rootvnode->v_mount != NULL &&
++				    native_union_identity(vnode_mount(dvp)) == rootvnode->v_mount &&
++				    (lva.va_parentid & (1ULL << 62)) == 0) {
++					vap->va_parentid = lva.va_parentid | (1ULL << 62);
++					VATTR_SET_SUPPORTED(vap, va_parentid);
++#endif /* XNU_TARGET_OS_OSX */
++				}
+ 			}
+ 			vnode_put(dvp);
+ 		} else
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -2450,7 +2450,14 @@
+ 	mount_t mp;
+ 	int error;
+ 
+-	mp = mount_lookupby_volfsid(fsid->val[0], 1);
++	int volfs_id = fsid->val[0];
++#if XNU_TARGET_OS_OSX && CONFIG_FIRMLINKS
++	if ((ino & (1ULL << 62)) && rootvnode != NULLVP && rootvnode->v_mount != NULL) {
++		ino &= ~(1ULL << 62);
++		volfs_id = rootvnode->v_mount->mnt_vfsstat.f_fsid.val[0];
++	}
++#endif
++	mp = mount_lookupby_volfsid(volfs_id, 1);
+ 	if (mp == NULL) {
+ 		return EINVAL;
+ 	}
+@@ -2522,6 +2529,16 @@
+ 	} else {
+ 		/* Get file id and move str to next component. */
+ 		ino = strtouq(str, &str, 10);
++#if XNU_TARGET_OS_OSX && CONFIG_FIRMLINKS
++		if ((ino & (1ULL << 62)) && rootvnode != NULLVP && rootvnode->v_mount != NULL) {
++			ino &= ~(1ULL << 62);
++			mount_t rmp = mount_lookupby_volfsid(rootvnode->v_mount->mnt_vfsstat.f_fsid.val[0], 1);
++			if (rmp != NULL) {
++				vfs_unbusy(mp);
++				mp = rmp;
++			}
++		}
++#endif
+ 	}
+ 
+ 	/* Get the target vnode. */
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -4277,6 +4277,12 @@
+ 	vnode_t vp = NULLVP;
+ 	struct mount *mp = NULL;
+ 
++#if XNU_TARGET_OS_OSX && CONFIG_FIRMLINKS
++	if (!realfsid && (objid & (1ULL << 62)) && rootvnode != NULLVP && rootvnode->v_mount != NULL) {
++		objid &= ~(1ULL << 62);
++		volfs_id = rootvnode->v_mount->mnt_vfsstat.f_fsid.val[0];
++	}
++#endif
+ 	if ((mp = mount_lookupby_volfsid(volfs_id, 1)) == NULL) {
+ 		error = ENOTSUP; /* unexpected failure */
+ 		return ENOTSUP;
