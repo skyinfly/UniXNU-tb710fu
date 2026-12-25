@@ -1566,9 +1566,14 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         layoutContainerSubviews(in: target.size)
         panel.ignoresMouseEvents = false
 
-        // Tier 1 (Docked): gently lift/shrink the focused window via Accessibility (never force-shrink keyboard!)
-        if viewportAvoidanceEnabled && presentationMode == .docked && !ff.isEmpty {
-            focusMonitor?.applyDockedWindowAvoidance(keyboardFrameAppKit: target, focusedFrameAppKit: ff)
+        // Tier 1 (Docked): gently lift/shrink the focused/frontmost window via Accessibility
+        // (also supports manual edge-capsule / menu-bar summon when auto-popup is off!)
+        if viewportAvoidanceEnabled && presentationMode == .docked {
+            focusMonitor?.applyDockedWindowAvoidance(
+                keyboardFrameAppKit: target,
+                focusedFrameAppKit: ff,
+                preferFrontmostWindowFallback: ff.isEmpty
+            )
         }
 
         if !isVisible {
