@@ -244,6 +244,7 @@ jobs:
 
       - name: Publish GPU addon tarball to prerelease build-dev-pl338
         if: success()
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

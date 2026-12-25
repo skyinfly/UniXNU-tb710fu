@@ -345,6 +345,7 @@ jobs:
           retention-days: 7
       - name: Publish kernel artifacts tarball to prerelease build-dev-pl338
         if: success()
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
