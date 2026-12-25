@@ -188,7 +188,7 @@ final class OPDFocusMonitor {
     /// Asynchronously reads up to 64 characters before the text caret from the currently focused AX element
     /// (used by Stage 2 QuickType prediction bar without ever blocking @MainActor).
     func readTextBeforeCursorAsync(completion: @escaping @MainActor (String) -> Void) {
-        guard AXIsProcessTrusted(), let elem = lastFocusedElement else {
+        guard AXIsProcessTrusted(), let elem = lastFocusedElement, lastFocusedPID != ProcessInfo.processInfo.processIdentifier else {
             completion("")
             return
         }
@@ -349,7 +349,7 @@ final class OPDFocusMonitor {
                     }
                     return mouseLoc
                 }()
-                guard !kbd.containsScreenPoint(loc) else {
+                guard !kbd.containsScreenPoint(loc) && !self.isPointInOwnWindow(loc) else {
                     self.pendingDoubleTapUpCheck = false
                     return
                 }
@@ -637,6 +637,7 @@ final class OPDFocusMonitor {
             pendingDoubleTapUpCheck = false
             return
         }
+        let effectiveLocal = isLocal || isPointInOwnWindow(loc)
         lastTapDownTime = timestamp
         lastTapScreenLoc = loc
         if suppressedElementHash != 0 {
@@ -659,22 +660,22 @@ final class OPDFocusMonitor {
             tapFollowupWork?.cancel()
             tapFollowupWork = nil
             cancelDoubleTapBurst()
-            pendingDoubleTapUpCheck = !isLocal
-            pendingDoubleTapIsLocal = isLocal
-            evaluateDoubleTapShowAsync(at: loc, allowSelfPid: isLocal, isFollowup: false)
+            pendingDoubleTapUpCheck = !effectiveLocal
+            pendingDoubleTapIsLocal = effectiveLocal
+            evaluateDoubleTapShowAsync(at: loc, allowSelfPid: effectiveLocal, isFollowup: false)
             // Safety-net staggered burst: catches cross-app / WebKit / Electron / SwiftUI focus
             // shifts (and lazy AXManualAccessibility activation) that finalize after mouseDown.
-            scheduleDoubleTapBurst(at: loc, allowSelfPid: isLocal, delays: [0.055, 0.16, 0.32, 0.52])
+            scheduleDoubleTapBurst(at: loc, allowSelfPid: effectiveLocal, delays: [0.055, 0.16, 0.32, 0.52])
             return
         }
 
         // If the user taps outside the keyboard while composing (e.g. blank area inside TextEdit
         // where the focused AXTextArea hash does not change), immediately clear active composition.
-        if !isLocal && kbd.isVisible && kbd.isComposing {
+        if !effectiveLocal && kbd.isVisible && kbd.isComposing {
             kbd.clearCompositionOnExternalTap()
         }
 
-        guard !isLocal, kbd.autoPopupEnabled, !kbd.isVisible else { return }
+        guard !effectiveLocal, kbd.autoPopupEnabled, !kbd.isVisible else { return }
         scheduleEarlyMouseDownCheck(at: loc)
     }
 
@@ -739,12 +740,32 @@ final class OPDFocusMonitor {
             return
         }
 
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        if isPointInOwnWindow(clickLoc) || isSelfFrontmost() {
+            pendingDoubleTapUpCheck = false
+            cancelDoubleTapBurst()
+            if allowSelfPid && isOwnWindowFirstResponderEditable() {
+                let now = CACurrentMediaTime()
+                let ctx = OPDFocusPerfContext(
+                    trigger: isFollowup ? "doubleTap_self_up" : "doubleTap_self",
+                    pid: selfPid,
+                    role: "NSText",
+                    tTapDown: lastTapDownTime,
+                    tEventStart: now,
+                    tAxFetchMs: 0.0,
+                    tEditableMs: 0.0
+                )
+                lastAutoShowTime = now
+                kbd.show(animated: true, perfContext: ctx)
+            }
+            return
+        }
+
         doubleTapGeneration &+= 1
         let gen = doubleTapGeneration
         let t0 = CACurrentMediaTime()
         let sysElem = systemWideElement
         let fallbackPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? activePID
-        let selfPid = ProcessInfo.processInfo.processIdentifier
         let primaryMaxY = (NSScreen.screens.first ?? NSScreen.main)?.frame.maxY ?? 0
         let shouldTryManualAx = !isFollowup && fallbackPid != 0 && fallbackPid != selfPid && !manualAxEnabledPIDs.contains(fallbackPid)
 
@@ -759,10 +780,11 @@ final class OPDFocusMonitor {
             if rc == .success, let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
                 let el = focusedRef as! AXUIElement
                 AXUIElementGetPid(el, &elemPid)
-                if allowSelfPid || elemPid != selfPid {
-                    targetElem = el
+                if elemPid == selfPid {
+                    return
                 }
-            } else if fallbackPid != 0 && (allowSelfPid || fallbackPid != selfPid) {
+                targetElem = el
+            } else if fallbackPid != 0 && fallbackPid != selfPid {
                 let appElem = AXUIElementCreateApplication(fallbackPid)
                 AXUIElementSetMessagingTimeout(appElem, axTimeout)
                 var f2: CFTypeRef?
@@ -800,7 +822,7 @@ final class OPDFocusMonitor {
                         guard let el = cur else { break }
                         var hPid: pid_t = 0
                         AXUIElementGetPid(el, &hPid)
-                        if allowSelfPid || hPid != selfPid {
+                        if hPid != selfPid {
                             let hRes = Self.inspectElementOffMain(el, pid: hPid, tAxMs: tAxMs, timeout: axTimeout)
                             if depth == 0 { hitRoleForLog = hRes.role }
                             if hRes.editable {
@@ -936,12 +958,18 @@ final class OPDFocusMonitor {
     }
 
     private func evaluateSystemFocusedElementAsync(trigger: String, allowHide: Bool, scheduleFollowupIfMiss: Bool = false, clickLoc: NSPoint? = nil) {
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        if isSelfFrontmost() {
+            return
+        }
+        if let pt = clickLoc, isPointInOwnWindow(pt) {
+            return
+        }
         evalGeneration &+= 1
         let gen = evalGeneration
         let t0 = CACurrentMediaTime()
         let sysElem = systemWideElement
         let fallbackPid = activePID
-        let selfPid = ProcessInfo.processInfo.processIdentifier
         let primaryMaxY = (NSScreen.screens.first ?? NSScreen.main)?.frame.maxY ?? 0
         axQueue.async { [weak self] in
             let tAx0 = CACurrentMediaTime()
@@ -954,9 +982,10 @@ final class OPDFocusMonitor {
             if rc == .success, let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
                 let el = focusedRef as! AXUIElement
                 AXUIElementGetPid(el, &elemPid)
-                if elemPid != selfPid {
-                    targetElem = el
+                if elemPid == selfPid {
+                    return
                 }
+                targetElem = el
             } else if fallbackPid != 0 && fallbackPid != selfPid {
                 let appElem = AXUIElementCreateApplication(fallbackPid)
                 AXUIElementSetMessagingTimeout(appElem, 0.04)
@@ -1038,6 +1067,7 @@ final class OPDFocusMonitor {
     }
 
     private func evaluateElementAsync(_ element: AXUIElement, pid: pid_t, trigger: String, tStart: CFTimeInterval, allowHide: Bool) {
+        guard pid != 0 && pid != ProcessInfo.processInfo.processIdentifier else { return }
         evalGeneration &+= 1
         let gen = evalGeneration
         axQueue.async { [weak self] in
@@ -1319,7 +1349,9 @@ final class OPDFocusMonitor {
     /// Attempts to gently lift/shrink the currently focused window via Accessibility so
     /// `focusedFrame.minY >= keyboardFrame.maxY + 16pt` without stealing focus.
     func applyDockedWindowAvoidance(keyboardFrameAppKit: CGRect, focusedFrameAppKit: CGRect) {
+        let selfPid = ProcessInfo.processInfo.processIdentifier
         guard AXIsProcessTrusted(), let elem = lastFocusedElement,
+              lastFocusedPID != selfPid, activePID != selfPid,
               let scr = NSScreen.screens.first ?? NSScreen.main else { return }
         let primaryMaxY = scr.frame.maxY
         let visibleAppKit = scr.visibleFrame
@@ -1425,6 +1457,23 @@ final class OPDFocusMonitor {
                 _ = AXUIElementSetAttributeValue(el, kAXSizeAttribute as CFString, sv)
             }
         }
+    }
+
+    private func isPointInOwnWindow(_ pt: NSPoint) -> Bool {
+        for w in NSApp.windows where w.isVisible && !w.ignoresMouseEvents {
+            if w.frame.contains(pt) { return true }
+        }
+        return false
+    }
+
+    private func isSelfFrontmost() -> Bool {
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        return NSApp.isActive || (NSWorkspace.shared.frontmostApplication?.processIdentifier == selfPid)
+    }
+
+    private func isOwnWindowFirstResponderEditable() -> Bool {
+        guard let resp = NSApp.keyWindow?.firstResponder else { return false }
+        return resp is NSText || resp is NSTextView
     }
 
     private func cancelPendingDebounces() {

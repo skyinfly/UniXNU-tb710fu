@@ -1,0 +1,53 @@
+name: TB710FU OPDTouchControl
+on:
+  push:
+    branches: ['build/tb710fu-touch-control']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  touch-control:
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - name: Check out the private device project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Select installed Xcode
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app || true
+          PICK=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            PICK="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            for cand in /Applications/Xcode_26*.app /Applications/Xcode_16*.app /Applications/Xcode.app; do
+              if [ -d "$cand/Contents/Developer" ]; then
+                PICK="$cand/Contents/Developer"
+              fi
+            done
+          fi
+          if [ -z "$PICK" ]; then
+            PICK="$(xcode-select -p)"
+          fi
+          echo "Selected DEVELOPER_DIR=$PICK"
+          echo "DEVELOPER_DIR=$PICK" >> "$GITHUB_ENV"
+      - name: Build and verify OPDTouchControl.app
+        run: |
+          set -euo pipefail
+          out=".work/touch-suite-out"
+          rm -rf "$out" .work/artifacts/touch-suite
+          mkdir -p "$out" .work/artifacts/touch-suite
+          bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh "$out"
+          codesign --verify --deep --strict "$out/OPDTouchControl.app"
+          tar -czf .work/artifacts/touch-suite/OPDTouchControl.app.tar.gz -C "$out" OPDTouchControl.app
+          shasum -a 256 "$out/OPDTouchControl.app/Contents/MacOS/OPDTouchControl" .work/artifacts/touch-suite/OPDTouchControl.app.tar.gz
+      - name: Upload OPDTouchControl artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-touch-control-${{ github.run_id }}
+          path: .work/artifacts/touch-suite/
+          if-no-files-found: error
+          include-hidden-files: false
+          retention-days: 7
