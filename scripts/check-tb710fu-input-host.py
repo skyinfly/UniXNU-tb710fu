@@ -45,7 +45,8 @@ SOURCES = [PACKAGE / name for name in (
 HEADERS = [PACKAGE / name for name in (
     'Tb710fuInputHardware.h', 'Tb710fuInputConfig.h', 'Tb710fuInputHidSlots.h',
     'Tb710fuMem.h', 'Tb710fuGeni.h', 'Tb710fuBacklightCore.h', 'Tb710fuNvt.h', 'Tb710fuNvtFirmware.h',
-    'Tb710fuPogoTrackpad.h', 'Tb710fuPogoLed.h',
+    'Tb710fuPogoTrackpad.h', 'Tb710fuPogoLed.h', 'Tb710fuKeyboard.h',
+    'Opd2515KbdProto.h', 'Opd2515TouchProto.h', 'Opd2515TouchGesture.h',
     'Tb710fuTracker.h', 'Tb710fuHid.h', 'Tb710fuSpmi.h', 'Tb710fuKeys.h',
 )]
 KERNEL_IMAGE = DEVICE / '.local/prelink-kernel.macho'
@@ -182,6 +183,15 @@ def check_probe_contract():
             'OSUnserializeXML(' in text and
             'pogo_mouse_submit(' not in text[text.index('if (pogo_init(&gPogoState))'):] and
             'pogo_gesture_action(' not in text[text.index('if (pogo_init(&gPogoState))'):]),
+        # These paths coexist with the physical native trackpad. Compiling
+        # the portable C packers alone did not catch the incomplete merge.
+        'opd_screen_dispatch': (
+            'OPD2515_VENDOR_CTRL_WITH_KBD_DESC' in text and
+            'opd2515_kbd::decodeKbdInjectReport(' in text and
+            'opd2515_kbd::splitTrackpadTouchesForDirectRects(' in text and
+            'opd2515_touch::processGestureFrame(' in text and
+            'touch_dispatch_frame(points, clampedCount)' in text and
+            'kernel_thread_start(kbd_inject_thread_entry,' in text),
         'native_only_touch_publish': (
             'create_hid_device("TB710FU Touchscreen", 0x0Du, 0x04u, 0x17EFu, 0x0001u,' in text and
             'kHidTouch' in text and
@@ -234,7 +244,10 @@ def check_probe_contract():
             'pogo_trackpad_submit(&reports[r])' in text and
             'tb710fu_pogo_tp_cancel(&pogoTrackpad, at_ns, reports)' in text and
             'tb710fu_pogo_tp_init(&pogoTrackpad);' in text and
-            'if (pogoTrackpad.active != 0u) flushTrackpad(now);' in text),
+            text.count('auto resetSession =') == 1 and
+            'tb710fu_pogo_key_release_all(&gPogoState.keys)' in text and
+            'flushTrackpad(now_ns());' in text and
+            'gPogoState.kbModifiers' not in text),
         'pogo_scroll_official_rate': (
             'pogo_personality_set_number(personality, "HIDScrollResolution", 26214400u);' in text and
             'pogo_personality_set_number(mp, "HIDScrollResolution", 26214400u);' in text and

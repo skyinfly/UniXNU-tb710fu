@@ -1914,6 +1914,15 @@ static void test_pogo_trackpad_reports(void)
     CHECK_EQ(state.active, 0u);
     CHECK_EQ(tb710fu_pogo_tp_cancel(&state, t + 2000000ull, reports), 0u);
 
+    /* A held physical button can outlive the last finger at detach. */
+    tb710fu_pogo_tp_init(&state);
+    CHECK_EQ(tb710fu_pogo_tp_feed(&state, t, NULL, 0u, 1u, reports), 1u);
+    CHECK_EQ(state.active, 0u);
+    CHECK_EQ(state.last_button, 1u);
+    CHECK_EQ(tb710fu_pogo_tp_cancel(&state, t + 1000000ull, reports), 1u);
+    CHECK_EQ(state.last_button, 0u);
+    CHECK_EQ(tb710fu_pogo_tp_cancel(&state, t + 2000000ull, reports), 0u);
+
     /* Out-of-range raw coordinates clamp to the physical surface. */
     tb710fu_pogo_tp_init(&state);
     mt2_contact(&contacts[0], 2u, 1u, 65535u, 65535u);

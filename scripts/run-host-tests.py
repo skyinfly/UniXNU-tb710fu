@@ -80,6 +80,13 @@ HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
         ["-std=c++17", "-idirafter", "tests/stubs"],
     ),
     (
+        "tb710fu_input_keyboard",
+        "c++",
+        ["tests/tb710fu_input_keyboard.cpp"],
+        ["package/Tb710fuInput"],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
         "tb710fu_opd_touch",
         "c++",
         ["tests/tb710fu_opd_touch.cpp"],
@@ -228,6 +235,7 @@ def run_python_and_static_suite() -> list[CaseResult]:
         ("python-unittest", "tests", [py, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"]),
         ("python-unittest", "tools", [py, "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py", "-v"]),
         ("host-c", "tb710fu_launchd_policy", [py, "scripts/check-tb710fu-launchd-host.py"]),
+        ("host-c", "tb710fu_input", [py, "scripts/check-tb710fu-input-host.py"]),
         ("static-verify", "verify_kernel_l1_series", [py, "tools/verify/verify_kernel_l1.py", "--check-series"]),
         ("static-verify", "check_refs", [py, "tools/verify/check_refs.py"]),
         ("static-verify", "tb710fu_bootargs_check", [py, "tools/tb710fu_bootargs.py", "--check"]),
