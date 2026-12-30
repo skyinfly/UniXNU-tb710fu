@@ -1,0 +1,104 @@
+name: TB710FU Companion Apps
+on:
+  push:
+    branches: ['build/tb710fu-companion-allinone']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: tb710fu-companion-apps-${{ github.ref_name }}
+  cancel-in-progress: false
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+defaults:
+  run:
+    shell: bash
+jobs:
+  companion-apps:
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - name: Check out the private device project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Select installed Xcode
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app || true
+          PICK=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            PICK="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            for cand in /Applications/Xcode_26*.app /Applications/Xcode_16*.app /Applications/Xcode.app; do
+              if [ -d "$cand/Contents/Developer" ]; then
+                PICK="$cand/Contents/Developer"
+              fi
+            done
+          fi
+          if [ -z "$PICK" ]; then
+            PICK="$(xcode-select -p)"
+          fi
+          echo "Selected DEVELOPER_DIR=$PICK"
+          echo "DEVELOPER_DIR=$PICK" >> "$GITHUB_ENV"
+      - name: Build TB710FU OPDTouchControl.app
+        run: |
+          LOG="${RUNNER_TEMP}/opd-touch-control.log"
+          out=".work/touch-suite-out"
+          set +e
+          (
+            set -euo pipefail
+            rm -rf "$out"
+            mkdir -p "$out"
+            bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh "$out"
+            lipo -archs "$out/OPDTouchControl.app/Contents/MacOS/OPDTouchControl" | grep -qx arm64
+            codesign --verify --deep --strict "$out/OPDTouchControl.app"
+            tar -czf "${RUNNER_TEMP}/OPDTouchControl.app.tar.gz" -C "$out" OPDTouchControl.app
+            shasum -a 256 "$out/OPDTouchControl.app/Contents/MacOS/OPDTouchControl" "${RUNNER_TEMP}/OPDTouchControl.app.tar.gz"
+          ) 2>&1 | tee "$LOG"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::OPDTouchControl failed (rc=${rc}): $(tail -n 30 "$LOG" | tr '\r\n' '  ' | cut -c1-1400)"
+            exit "$rc"
+          fi
+      - name: Build TB710FU WiFiRegion.app
+        run: |
+          LOG="${RUNNER_TEMP}/wifi-region.log"
+          set +e
+          (
+            set -euo pipefail
+            bash tools/tb710fu-wifi-region/build.sh
+            lipo -archs tools/tb710fu-wifi-region/out/WiFiRegion.app/Contents/MacOS/WiFiRegion | grep -qx arm64
+            codesign --verify --deep --strict tools/tb710fu-wifi-region/out/WiFiRegion.app
+            tar -czf "${RUNNER_TEMP}/WiFiRegion.app.tar.gz" -C tools/tb710fu-wifi-region/out WiFiRegion.app
+            shasum -a 256 tools/tb710fu-wifi-region/out/WiFiRegion.app/Contents/MacOS/WiFiRegion "${RUNNER_TEMP}/WiFiRegion.app.tar.gz"
+          ) 2>&1 | tee "$LOG"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::WiFiRegion failed (rc=${rc}): $(tail -n 30 "$LOG" | tr '\r\n' '  ' | cut -c1-1400)"
+            exit "$rc"
+          fi
+      - name: Upload companion app artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-companion-apps-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/OPDTouchControl.app.tar.gz
+            ${{ runner.temp }}/WiFiRegion.app.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish companion app tarballs to prerelease build-dev-allinone
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ls -lh "${RUNNER_TEMP}/OPDTouchControl.app.tar.gz" "${RUNNER_TEMP}/WiFiRegion.app.tar.gz"
+          shasum -a 256 "${RUNNER_TEMP}/OPDTouchControl.app.tar.gz" "${RUNNER_TEMP}/WiFiRegion.app.tar.gz"
+          gh release upload build-dev-allinone \
+            "${RUNNER_TEMP}/OPDTouchControl.app.tar.gz" \
+            "${RUNNER_TEMP}/WiFiRegion.app.tar.gz" \
+            --clobber
