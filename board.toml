@@ -154,6 +154,35 @@ kernel_args = [
   "wifi=5",
   "bt=4",
 ]
+# TB710FU 11.1" 3200x2000 landscape panel (~65 px symmetric rounded corners, no camera hole).
+# Stored in /chosen/text-fixups (NOT boot-args) to preserve the 1024-byte DarwinBoot budget.
+text_fixups = [
+  # CoreUI CUICreateDisplayShapeAndComputeCornerRadius (26C5035r): suppress part=9 Dynamic Island.
+  "dyld_shared_cache_arm64e.03,6fcd28c,3f270071,3f230071",
+  "dyld_shared_cache_arm64e.03,6fcd7b4,400900b4,4a000014",
+  # SkyLight WS::Displays::Display::evaluate_display_parts (26C5035r): rotation-invariant 1.25x
+  # corner radius (r = 26.09 * 1.25 = 32.61 pt = 65.2 px @ 2x, ~4.87 mm) across TR/TL/BL/BR.
+  "dyld_shared_cache_arm64e.01,246c398,01e4006f0820601ea0000054614e40fd,614e40fd625a40fd2108621e21c0611e",
+  "dyld_shared_cache_arm64e.01,246c3a8,625640fd0208621e2108401f,02906e1e0008621e2108601e",
+  "dyld_shared_cache_arm64e.01,246c40c,01e4006f0820601ea0000054614e40fd,614e40fd625a40fd2108621e21c0611e",
+  "dyld_shared_cache_arm64e.01,246c41c,625640fd0208621e2108401f,02906e1e0008621e2108601e",
+  "dyld_shared_cache_arm64e.01,246c480,01e4006f0820601ea0000054614e40fd,614e40fd625a40fd2108621e21c0611e",
+  "dyld_shared_cache_arm64e.01,246c490,625640fd0208621e2108401f,02906e1e0008621e2108601e",
+  "dyld_shared_cache_arm64e.01,246c4f4,01e4006f0820601ea0000054614e40fd,614e40fd625a40fd2108621e21c0611e",
+  "dyld_shared_cache_arm64e.01,246c504,625640fd0208621e2108401f,02906e1e0008621e2108601e",
+  # SkyLight Menu Bar height: floor(r * 17/16) = 34 pt in both landscape and portrait (no punch-hole).
+  "dyld_shared_cache_arm64e.01,246c614,e00313aa2efeff9720010034603640fd,60ca40fd0820601e2d010054610a546d",
+  "dyld_shared_cache_arm64e.01,246c624,613e40fd481f00b002c145fd2108621e,2020621e01306e1e02306e1e21cc621e",
+  "dyld_shared_cache_arm64e.01,246c634,0004421f,0008611e",
+  # MenuBarAgent & AppKit outer margins: +/-20.0 pt -> +/-24.0 pt.
+  "MenuBarAgent,436410,0290761e,0210771e",
+  "MenuBarAgent,447874,0090661e,0010671e",
+  "MenuBarAgent,44802c,0090661e,0010671e",
+  "MenuBarAgent,448604,0090761e,0010771e",
+  "MenuBarAgent,448e74,0190661e,0110671e",
+  "MenuBarAgent,448e9c,0290661e,0210671e",
+  "dyld_shared_cache_arm64e.03,263f27c,0090661e,0010671e",
+]
 # Do not inject text-fixup0 for dyld_shared_cache_arm64e.03+0x5de1134 on 4 KiB XNU:
 # patching 1 of 4 pages inside a 16 KiB APFS decmpfs block triggers EAUTH (error 94)
 # hash mismatch and WindowServer SIGBUS whenever a sibling 4 KiB page faults later.
@@ -173,8 +202,10 @@ ideal-screen-colorspace = "sRGB"
 product-soc-name = "Qualcomm Snapdragon 8 Gen 3"
 
 [adt.product.u32]
-# TB710FU panel has no MacBook Pro camera notch; clear inherited Mac17,11 cutout flag.
-partially-occluded-display = 0
+# TB710FU panel has 4 symmetric rounded corners (~65 px) and no camera notch/island cutout.
+"artwork-device-subtype" = 1986
+"has-round-cornered-mac-display" = 1
+"partially-occluded-display" = 0
 
 [payload.adt]
 # Data uses a packed seed with persistent UFS storage (data-persist=2).

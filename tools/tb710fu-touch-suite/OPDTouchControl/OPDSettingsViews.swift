@@ -660,12 +660,51 @@ struct OPDPowerSystemSettingsView: View {
     @State private var unlockExpanded = true
     @State private var showingLockTrial = false
 
+    private var chargeLimitCaption: String {
+        if !telemetry.chargeLimitOn {
+            return "未启用限充（默认跟随原厂充电管理）。"
+        }
+        if telemetry.sample?.chgLimitPaused == true {
+            return "已暂停充电（达到 \(telemetry.chargeLimitPct)% 上限，回落至 \(max(telemetry.chargeLimitPct - 3, 0))% 以下自动恢复）。"
+        }
+        return "已启用 \(telemetry.chargeLimitPct)% 上限滞回保护（回落 3% 自动恢复充电）。"
+    }
+
     var body: some View {
         Form {
             Section("设备控制") {
                 Toggle("手电筒", isOn: Binding(get: { telemetry.torch }, set: { telemetry.setAccessory("torch", $0) }))
                 Toggle("双击亮屏", isOn: Binding(get: { telemetry.doubleTap }, set: { telemetry.setAccessory("doubleTap", $0) }))
                 Toggle("熄屏保持联网", isOn: Binding(get: { !telemetry.hallEnable }, set: { telemetry.setHallEnable(!$0) }))
+            }
+
+            Section("电池健康与限充") {
+                Toggle("启用充电上限滞回保护", isOn: Binding(
+                    get: { telemetry.chargeLimitOn },
+                    set: { telemetry.setChargeLimit(enabled: $0) }
+                ))
+                HStack {
+                    Text("充电上限阈值")
+                    Slider(
+                        value: Binding(
+                            get: { Double(telemetry.chargeLimitPct) },
+                            set: { telemetry.chargeLimitPct = Int(($0 / 5.0).rounded() * 5.0) }
+                        ),
+                        in: 60...95,
+                        step: 5
+                    ) { editing in
+                        if !editing && telemetry.chargeLimitOn {
+                            telemetry.setChargeLimit(enabled: true, pct: telemetry.chargeLimitPct)
+                        }
+                    }
+                    .disabled(!telemetry.chargeLimitOn)
+                    Text("\(telemetry.chargeLimitPct)%")
+                        .monospacedDigit()
+                        .frame(width: 40, alignment: .trailing)
+                }
+                Text(chargeLimitCaption)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("菜单栏状态指示") {

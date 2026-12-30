@@ -967,6 +967,112 @@ static void test_source_never_raises_input_limit(void)
     }
 }
 
+static void test_charge_limit_hysteresis_and_backoff(void)
+{
+    Tb710fuBattmgr bm;
+    uint8_t out[24], reply[24];
+    int sets = 0;
+
+    /* 1. Default disabled: zero OP_BATTERY_SET and zero PROP_CHG_CTRL_LIM_MAX reads. */
+    tb710fu_battmgr_init(&bm);
+    tb710fu_battmgr_refresh(&bm, 1);
+    for (unsigned g = 0; g < 64; ++g) {
+        if (!tb710fu_battmgr_next(&bm, out)) break;
+        const uint32_t op = get32(out + 8), id = get32(out + 16);
+        CHECK(op != TB710FU_BATTMGR_OP_BATTERY_SET);
+        CHECK(!(op == TB710FU_BATTMGR_OP_BATTERY_GET && id == TB710FU_BATTMGR_PROP_CHG_CTRL_LIM_MAX));
+        int32_t val = 1;
+        if (op == TB710FU_BATTMGR_OP_BATTERY_GET && id == 4) val = 8500; /* 85% */
+        if (op == TB710FU_BATTMGR_OP_BATTERY_GET && id == 10) val = 4000000;
+        frame(reply, op, id, val, 0);
+        if (tb710fu_battmgr_receive(&bm, reply, 24) == BmCycleDone) break;
+    }
+    CHECK(!bm.chg_limit_pct && !bm.chg_limit_paused && !bm.chg_limit_sets);
+
+    /* 2. Enable 80% while external=1 and SOC=80%: pauses charging (op=0x31 prop=10 val=0). */
+    tb710fu_battmgr_set_charge_limit(&bm, 80);
+    CHECK(bm.chg_limit_pct == 80 && bm.chg_limit_paused == 1 && bm.chg_limit_due == 1);
+    CHECK(tb710fu_battmgr_next(&bm, out) == 24);
+    CHECK(get32(out + 8) == TB710FU_BATTMGR_OP_BATTERY_SET && get32(out + 16) == 10 && get32(out + 20) == 0);
+    frame(reply, TB710FU_BATTMGR_OP_BATTERY_SET, 10, 0, 0);
+    CHECK(tb710fu_battmgr_receive(&bm, reply, 24) == BmAnswer);
+    CHECK(bm.chg_limit_sets == 1 && bm.chg_limit_result == 0);
+
+    /* Drain ctrl_max_due (prop=11 -> 6000000 uA) and finish cycle at 78% (hysteresis keeps paused). */
+    for (unsigned g = 0; g < 64; ++g) {
+        if (!tb710fu_battmgr_next(&bm, out)) break;
+        const uint32_t op = get32(out + 8), id = get32(out + 16);
+        CHECK(op != TB710FU_BATTMGR_OP_BATTERY_SET);
+        int32_t val = 1;
+        if (op == TB710FU_BATTMGR_OP_BATTERY_GET && id == 11) val = 6000000;
+        if (op == TB710FU_BATTMGR_OP_BATTERY_GET && id == 4) val = 7800; /* 78% > 77% */
+        if (op == TB710FU_BATTMGR_OP_BATTERY_GET && id == 10) val = 0;
+        frame(reply, op, id, val, 0);
+        if (tb710fu_battmgr_receive(&bm, reply, 24) == BmCycleDone) break;
+    }
+    CHECK(bm.chg_limit_paused == 1 && bm.ctrl_max_valid == 1 && bm.ctrl_max_ua == 6000000);
+
+    /* 3. Drop to 77% (80 - 3): resumes charging with ctrl_max_ua (6000000 uA). */
+    tb710fu_battmgr_refresh(&bm, 0);
+    for (unsigned g = 0; g < 64; ++g) {
+        if (!tb710fu_battmgr_next(&bm, out)) break;
+        const uint32_t op = get32(out + 8), id = get32(out + 16);
+        int32_t val = 1;
+        if (op == TB710FU_BATTMGR_OP_BATTERY_GET && id == 4) val = 7700;
+        if (op == TB710FU_BATTMGR_OP_BATTERY_GET && id == 10) val = 0;
+        frame(reply, op, id, val, 0);
+        if (tb710fu_battmgr_receive(&bm, reply, 24) == BmCycleDone) break;
+    }
+    CHECK(bm.chg_limit_paused == 0 && bm.chg_limit_due == 1);
+    CHECK(tb710fu_battmgr_next(&bm, out) == 24);
+    CHECK(get32(out + 8) == TB710FU_BATTMGR_OP_BATTERY_SET && get32(out + 16) == 10 && get32(out + 20) == 6000000);
+    frame(reply, TB710FU_BATTMGR_OP_BATTERY_SET, 10, 6000000, 0);
+    CHECK(tb710fu_battmgr_receive(&bm, reply, 24) == BmAnswer);
+    CHECK(bm.chg_limit_sets == 2);
+
+    /* 4. Pause again and verify disabling (0) restores ctrl_max_ua immediately. */
+    bm.value[BmCapacity] = 8100;
+    tb710fu_battmgr_set_charge_limit(&bm, 80);
+    CHECK(bm.chg_limit_paused == 1 && bm.chg_limit_due == 1);
+    CHECK(tb710fu_battmgr_next(&bm, out) == 24);
+    frame(reply, TB710FU_BATTMGR_OP_BATTERY_SET, 10, 0, 0);
+    CHECK(tb710fu_battmgr_receive(&bm, reply, 24) == BmAnswer);
+    tb710fu_battmgr_set_charge_limit(&bm, 0);
+    CHECK(bm.chg_limit_pct == 0 && bm.chg_limit_paused == 0 && bm.chg_limit_due == 1);
+    CHECK(tb710fu_battmgr_next(&bm, out) == 24);
+    CHECK(get32(out + 20) == 6000000);
+    frame(reply, TB710FU_BATTMGR_OP_BATTERY_SET, 10, 6000000, 0);
+    CHECK(tb710fu_battmgr_receive(&bm, reply, 24) == BmAnswer);
+
+    /* 5. Firmware error backoff: stops retrying after 3 failures. */
+    for (unsigned g = 0; g < 128; ++g) {
+        if (!tb710fu_battmgr_next(&bm, out)) break;
+        const uint32_t op = get32(out + 8), id = get32(out + 16);
+        int32_t val = (op == TB710FU_BATTMGR_OP_BATTERY_GET && id == 4) ? 8500 : 1;
+        frame(reply, op, id, val, 0);
+        (void)tb710fu_battmgr_receive(&bm, reply, 24);
+    }
+    tb710fu_battmgr_set_charge_limit(&bm, 80);
+    CHECK(bm.chg_limit_paused == 1 && bm.chg_limit_due == 1);
+    for (int i = 0; i < 6; ++i) {
+        for (unsigned g = 0; g < 64; ++g) {
+            if (!tb710fu_battmgr_next(&bm, out)) break;
+            const uint32_t op = get32(out + 8), id = get32(out + 16);
+            if (op == TB710FU_BATTMGR_OP_BATTERY_SET) {
+                sets++;
+                frame(reply, op, id, 0, 0xfffffffb); /* -5 */
+                CHECK(tb710fu_battmgr_receive(&bm, reply, 24) == BmAnswer);
+                continue;
+            }
+            int32_t val = (op == TB710FU_BATTMGR_OP_BATTERY_GET && id == 4) ? 8500 : 1;
+            frame(reply, op, id, val, 0);
+            if (tb710fu_battmgr_receive(&bm, reply, 24) == BmCycleDone) break;
+        }
+        if (!bm.chg_limit_due) tb710fu_battmgr_refresh(&bm, 0);
+    }
+    CHECK(sets == 3 && bm.chg_limit_tries == 3 && bm.chg_limit_result == -5);
+}
+
 int main(void)
 {
     printf("TB710FU battery codec host test\n");
@@ -992,6 +1098,7 @@ int main(void)
     test_configured_sdp();
     test_zero_limit_never_writes();
     test_source_never_raises_input_limit();
+    test_charge_limit_hysteresis_and_backoff();
     if (failures) {
         printf("result: %d check(s) failed\n", failures);
         return 1;
