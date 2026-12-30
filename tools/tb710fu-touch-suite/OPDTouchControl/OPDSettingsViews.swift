@@ -664,7 +664,7 @@ struct OPDPowerSystemSettingsView: View {
         if !telemetry.chargeLimitOn {
             return "未启用限充（默认跟随原厂充电管理）。"
         }
-        if telemetry.sample?.chgLimitPaused == true {
+        if telemetry.sample.chgLimitPaused {
             return "已暂停充电（达到 \(telemetry.chargeLimitPct)% 上限，回落至 \(max(telemetry.chargeLimitPct - 3, 0))% 以下自动恢复）。"
         }
         return "已启用 \(telemetry.chargeLimitPct)% 上限滞回保护（回落 3% 自动恢复充电）。"
@@ -691,12 +691,13 @@ struct OPDPowerSystemSettingsView: View {
                             set: { telemetry.chargeLimitPct = Int(($0 / 5.0).rounded() * 5.0) }
                         ),
                         in: 60...95,
-                        step: 5
-                    ) { editing in
-                        if !editing && telemetry.chargeLimitOn {
-                            telemetry.setChargeLimit(enabled: true, pct: telemetry.chargeLimitPct)
+                        step: 5,
+                        onEditingChanged: { editing in
+                            if !editing && telemetry.chargeLimitOn {
+                                telemetry.setChargeLimit(enabled: true, pct: telemetry.chargeLimitPct)
+                            }
                         }
-                    }
+                    )
                     .disabled(!telemetry.chargeLimitOn)
                     Text("\(telemetry.chargeLimitPct)%")
                         .monospacedDigit()
