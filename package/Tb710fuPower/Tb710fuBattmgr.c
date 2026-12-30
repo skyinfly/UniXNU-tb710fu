@@ -105,8 +105,10 @@ static void advance(Tb710fuBattmgr *b)
 }
 
 static int finish(Tb710fuBattmgr *b);
-static int valid_capacity(uint32_t value);
 static void check_charge_limit(Tb710fuBattmgr *b);
+
+/* Unsigned hundredths of a percent. Never clamp error sentinels to empty or full. */
+static int valid_capacity(uint32_t value) {return value <= 10000u;}
 
 static uint32_t charge_resume_ua(const Tb710fuBattmgr *b)
 {
@@ -353,9 +355,6 @@ void tb710fu_battmgr_timeout(Tb710fuBattmgr *b)
     advance(b);
     finish(b);
 }
-
-/* Unsigned hundredths of a percent. Never clamp error sentinels to empty or full. */
-static int valid_capacity(uint32_t value) {return value <= 10000u;}
 
 int tb710fu_battmgr_receive(Tb710fuBattmgr *b, const uint8_t *data, uint32_t length)
 {
