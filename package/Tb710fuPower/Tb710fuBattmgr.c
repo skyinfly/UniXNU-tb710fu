@@ -104,11 +104,51 @@ static void advance(Tb710fuBattmgr *b)
     skip_to_wanted(b);
 }
 
+static int finish(Tb710fuBattmgr *b);
+static void check_charge_limit(Tb710fuBattmgr *b);
+
+/* Unsigned hundredths of a percent. Never clamp error sentinels to empty or full. */
+static int valid_capacity(uint32_t value) {return value <= 10000u;}
+
+static uint32_t charge_resume_ua(const Tb710fuBattmgr *b)
+{
+    return (b->ctrl_max_valid && b->ctrl_max_ua > 0) ? (uint32_t)b->ctrl_max_ua : 5000000u;
+}
+
+static void queue_charge_limit(Tb710fuBattmgr *b, uint32_t ua)
+{
+    if (b->chg_limit_tries >= 3) return;
+    b->chg_limit_want_ua = ua;
+    b->chg_limit_due = 1;
+}
+
+void tb710fu_battmgr_set_charge_limit(Tb710fuBattmgr *b, int pct)
+{
+    if (pct <= 0) {
+        const int was_paused = b->chg_limit_paused;
+        b->chg_limit_pct = 0;
+        b->chg_limit_paused = 0;
+        b->chg_limit_tries = 0;
+        b->chg_limit_due = 0;
+        if (was_paused) queue_charge_limit(b, charge_resume_ua(b));
+        return;
+    }
+    if (pct < 60) pct = 60;
+    if (pct > 95) pct = 95;
+    b->chg_limit_pct = (uint8_t)pct;
+    b->chg_limit_tries = 0;
+    b->chg_limit_result = 0;
+    if (!b->ctrl_max_valid) b->ctrl_max_due = 1;
+    check_charge_limit(b);
+}
+
 void tb710fu_battmgr_refresh(Tb710fuBattmgr *b, int slow)
 {
     /* A queued computer-port limit belongs only to the completed sample.
      * A new connector indication can arrive before the request is sent. */
     b->limit_due = 0;
+    if ((b->chg_limit_pct || b->chg_limit_paused) && (!b->ctrl_max_valid || slow))
+        b->ctrl_max_due = 1;
     if (b->cursor != NO_CYCLE) {
         if (slow || !b->refresh_wanted) b->refresh_wanted = 1 + (slow != 0);
         return;
@@ -144,7 +184,18 @@ void tb710fu_battmgr_usb_changed(Tb710fuBattmgr *b)
 
 uint32_t tb710fu_battmgr_next(Tb710fuBattmgr *b, uint8_t out[TB710FU_BATTMGR_REQUEST_BYTES])
 {
-    if (b->in_flight || b->limit_in_flight) return 0;
+    if (b->in_flight || b->limit_in_flight || b->chg_limit_in_flight || b->ctrl_max_in_flight) return 0;
+    if (b->chg_limit_due) {
+        header(out, TB710FU_BATTMGR_OP_BATTERY_SET);
+        put32(out + 12, 0);
+        put32(out + 16, TB710FU_BATTMGR_PROP_CHG_CTRL_LIM);
+        put32(out + 20, b->chg_limit_want_ua);
+        b->chg_limit_sent_ua = b->chg_limit_want_ua;
+        b->chg_limit_in_flight = 1;
+        b->chg_limit_due = 0;
+        b->chg_limit_tries++;
+        return TB710FU_BATTMGR_REQUEST_BYTES;
+    }
     if (b->limit_due) {
         header(out, TB710FU_BATTMGR_OP_USB_SET);
         put32(out + 12, 0);
@@ -153,6 +204,15 @@ uint32_t tb710fu_battmgr_next(Tb710fuBattmgr *b, uint8_t out[TB710FU_BATTMGR_REQ
         b->limit_in_flight = b->limit_due;
         b->limit_due = 0;
         b->limit_tries++;
+        return TB710FU_BATTMGR_REQUEST_BYTES;
+    }
+    if (b->ctrl_max_due) {
+        header(out, TB710FU_BATTMGR_OP_BATTERY_GET);
+        put32(out + 12, 0);
+        put32(out + 16, TB710FU_BATTMGR_PROP_CHG_CTRL_LIM_MAX);
+        put32(out + 20, 0);
+        b->ctrl_max_in_flight = 1;
+        b->ctrl_max_due = 0;
         return TB710FU_BATTMGR_REQUEST_BYTES;
     }
     if (b->cursor == NO_CYCLE || b->cursor >= BmFields) return 0;
@@ -195,6 +255,56 @@ static void check_limit(Tb710fuBattmgr *b)
     b->limit_due = want;
 }
 
+/* Hysteresis charge-limit policy (0=off, 60..95=active threshold, -3% resume band). */
+static void check_charge_limit(Tb710fuBattmgr *b)
+{
+    if (b->usb_changed) return;
+    if (!b->chg_limit_pct) {
+        if (b->chg_limit_paused) {
+            b->chg_limit_paused = 0;
+            b->chg_limit_tries = 0;
+            queue_charge_limit(b, charge_resume_ua(b));
+        }
+        return;
+    }
+    const int offline = b->usb_source ||
+        (b->usb_detached && (b->usb_changed || !(b->valid & (1u << BmUsbOnline))));
+    const int online_valid = ((b->valid | b->charge_known) & (1u << BmUsbOnline)) &&
+        b->value[BmUsbOnline] >= 0 && b->value[BmUsbOnline] != INT32_MAX;
+    if (!(offline || online_valid)) return;
+    const int external = !offline && online_valid && b->value[BmUsbOnline] > 0;
+    if (!external) {
+        if (b->chg_limit_paused) {
+            b->chg_limit_paused = 0;
+            b->chg_limit_tries = 0;
+            queue_charge_limit(b, charge_resume_ua(b));
+        } else {
+            b->chg_limit_tries = 0;
+            b->chg_limit_result = 0;
+        }
+        return;
+    }
+    if (!(((b->valid | b->charge_known) & (1u << BmCapacity)) &&
+          valid_capacity((uint32_t)b->value[BmCapacity]))) return;
+    const int percent = (b->value[BmCapacity] + 50) / 100;
+    const int resume_pct = (int)b->chg_limit_pct > 3 ? (int)b->chg_limit_pct - 3 : 0;
+    if (!b->chg_limit_paused && percent >= (int)b->chg_limit_pct) {
+        b->chg_limit_paused = 1;
+        b->chg_limit_tries = 0;
+        b->chg_limit_result = 0;
+        queue_charge_limit(b, 0u);
+    } else if (b->chg_limit_paused && percent <= resume_pct) {
+        b->chg_limit_paused = 0;
+        b->chg_limit_tries = 0;
+        b->chg_limit_result = 0;
+        queue_charge_limit(b, charge_resume_ua(b));
+    } else if (b->chg_limit_paused && b->chg_limit_tries > 0 && b->chg_limit_tries < 3 &&
+               (b->chg_limit_result != 0 ||
+                ((b->valid & (1u << BmCtrlLimit)) && b->value[BmCtrlLimit] > 0))) {
+        queue_charge_limit(b, 0u);
+    }
+}
+
 /* Ends the cycle when the cursor ran past the last field; starts the remembered one. Returns 1 when a cycle ended. */
 static int finish(Tb710fuBattmgr *b)
 {
@@ -206,6 +316,7 @@ static int finish(Tb710fuBattmgr *b)
         b->usb_changed = 0;
     }
     check_limit(b);
+    check_charge_limit(b);
     if (b->refresh_wanted) {
         const int slow = b->refresh_wanted == 2;
         b->refresh_wanted = 0;
@@ -216,7 +327,9 @@ static int finish(Tb710fuBattmgr *b)
 
 void tb710fu_battmgr_timeout(Tb710fuBattmgr *b)
 {
+    if (b->chg_limit_in_flight) {b->chg_limit_in_flight = 0; b->chg_limit_result = -60; b->timeouts++; return;}
     if (b->limit_in_flight) {b->limit_in_flight = 0; b->limit_result = -60; b->timeouts++; return;}
+    if (b->ctrl_max_in_flight) {b->ctrl_max_in_flight = 0; b->ctrl_max_valid = 0; b->timeouts++; return;}
     if (b->cursor == NO_CYCLE || !b->in_flight) return;
     b->timeouts++;
     b->last_timeout = b->cursor;
@@ -224,9 +337,6 @@ void tb710fu_battmgr_timeout(Tb710fuBattmgr *b)
     advance(b);
     finish(b);
 }
-
-/* Unsigned hundredths of a percent. Never clamp error sentinels to empty or full. */
-static int valid_capacity(uint32_t value) {return value <= 10000u;}
 
 int tb710fu_battmgr_receive(Tb710fuBattmgr *b, const uint8_t *data, uint32_t length)
 {
@@ -265,12 +375,36 @@ int tb710fu_battmgr_receive(Tb710fuBattmgr *b, const uint8_t *data, uint32_t len
         return BmNotified;
     }
     if (type != TB710FU_BATTMGR_TYPE_REQUEST) {b->ignored++; return BmIgnored;}
+    if (opcode == TB710FU_BATTMGR_OP_BATTERY_SET) {
+        if (!b->chg_limit_in_flight || length < 24 ||
+            le32(data + 12) != TB710FU_BATTMGR_PROP_CHG_CTRL_LIM) {b->ignored++; return BmIgnored;}
+        b->chg_limit_result = (int32_t)le32(data + 20);
+        if (!b->chg_limit_result) b->chg_limit_sets++;
+        b->chg_limit_in_flight = 0;
+        tb710fu_battmgr_refresh(b, 0);
+        return BmAnswer;
+    }
     if (opcode == TB710FU_BATTMGR_OP_USB_SET) {
         if (!b->limit_in_flight || length < 24 || le32(data + 12) != 5) {b->ignored++; return BmIgnored;}
         b->limit_result = (int32_t)le32(data + 20);
         if (!b->limit_result) b->limit_sets++;
         b->limit_in_flight = 0;
         tb710fu_battmgr_refresh(b, 0);  /* read the limit back */
+        return BmAnswer;
+    }
+    if (b->ctrl_max_in_flight) {
+        if (opcode != TB710FU_BATTMGR_OP_BATTERY_GET || length < 24 ||
+            le32(data + 12) != TB710FU_BATTMGR_PROP_CHG_CTRL_LIM_MAX) {b->ignored++; return BmIgnored;}
+        b->responses++;
+        const uint32_t value = le32(data + 16), result = le32(data + 20);
+        if (!result && value > 0 && value < INT32_MAX) {
+            b->ctrl_max_ua = (int32_t)value;
+            b->ctrl_max_valid = 1;
+        } else {
+            b->errors++;
+            b->ctrl_max_valid = 0;
+        }
+        b->ctrl_max_in_flight = 0;
         return BmAnswer;
     }
     if (b->cursor == NO_CYCLE || b->cursor >= BmFields || !b->in_flight || length < 24) {b->ignored++; return BmIgnored;}
@@ -331,6 +465,9 @@ void tb710fu_battmgr_snapshot(const Tb710fuBattmgr *b, Tb710fuBatterySnapshot *s
     s->cycles_valid = HAS(BmCycles) && s->cycles >= 0 && s->cycles != INT32_MAX;
     s->ctrl_limit_ua = HAS(BmCtrlLimit) && V(BmCtrlLimit) > 0 && V(BmCtrlLimit) != INT32_MAX ?
         V(BmCtrlLimit) : 0;
+    s->ctrl_limit_max_ua = b->ctrl_max_valid && b->ctrl_max_ua > 0 ? b->ctrl_max_ua : 0;
+    s->chg_limit_pct = b->chg_limit_pct;
+    s->chg_limit_paused = b->chg_limit_paused;
     /* The gauge reports times in seconds, and a negative or huge value when it has none. */
     s->time_to_empty_min = HAS(BmTimeToEmpty) && V(BmTimeToEmpty) > 0 && V(BmTimeToEmpty) < 100 * 3600 ? V(BmTimeToEmpty) / 60 : -1;
     s->time_to_full_min = HAS(BmTimeToFull) && V(BmTimeToFull) > 0 && V(BmTimeToFull) < 100 * 3600 ? V(BmTimeToFull) / 60 : -1;
