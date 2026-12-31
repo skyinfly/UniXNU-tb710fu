@@ -88,8 +88,11 @@ jobs:
           sudo mkdir -p /usr/local/opt/llvm /usr/local/bin
           sudo chown -R "$(id -u):$(id -g)" /usr/local/opt/llvm
           echo "Downloading prebuilt LLVM 20.1.7 for macOS x86_64..."
-          curl -fsSL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.7/LLVM-20.1.7-macOS-X64.tar.xz" \
-            | tar -xJf - --strip-components=1 -C /usr/local/opt/llvm
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+            -o "${RUNNER_TEMP}/llvm.tar.xz" \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.7/LLVM-20.1.7-macOS-X64.tar.xz"
+          tar -xJf "${RUNNER_TEMP}/llvm.tar.xz" --strip-components=1 -C /usr/local/opt/llvm
+          rm -f "${RUNNER_TEMP}/llvm.tar.xz"
           sudo ln -sfn /usr/local/opt/llvm /usr/local/opt/lld
           for bin in llvm-objcopy llvm-mc llvm-nm llvm-lib llvm-rc llvm-ar llvm-strip lld ld.lld lld-link; do
             if [ -x "/usr/local/opt/llvm/bin/${bin}" ]; then
@@ -99,14 +102,19 @@ jobs:
           test -x /usr/local/opt/llvm/bin/llvm-objcopy
           test -x /usr/local/opt/llvm/bin/lld
           if ! command -v ninja >/dev/null; then
-            curl -fsSL --retry 3 -o "${RUNNER_TEMP}/ninja-mac.zip" "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip"
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+              -o "${RUNNER_TEMP}/ninja-mac.zip" \
+              "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip"
             unzip -qo "${RUNNER_TEMP}/ninja-mac.zip" -d "${RUNNER_TEMP}/ninja"
             sudo install -m 0755 "${RUNNER_TEMP}/ninja/ninja" /usr/local/bin/ninja
             rm -rf "${RUNNER_TEMP}/ninja-mac.zip" "${RUNNER_TEMP}/ninja"
           fi
           if ! command -v cmake >/dev/null; then
-            curl -fsSL --retry 3 "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-macos-universal.tar.gz" \
-              | tar -xzf - -C "${RUNNER_TEMP}"
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+              -o "${RUNNER_TEMP}/cmake.tar.gz" \
+              "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-macos-universal.tar.gz"
+            tar -xzf "${RUNNER_TEMP}/cmake.tar.gz" -C "${RUNNER_TEMP}"
+            rm -f "${RUNNER_TEMP}/cmake.tar.gz"
             sudo ln -sfn "${RUNNER_TEMP}/cmake-3.31.6-macos-universal/CMake.app/Contents/bin/cmake" /usr/local/bin/cmake
           fi
           if ! command -v unifdef >/dev/null; then
@@ -278,7 +286,7 @@ jobs:
           codesign --verify --strict .work/artifacts/sleepd/tb710fu-sleepd
           cp tools/tb710fu-sleepd/org.unixnu.tb710fu.sleepd.plist .work/artifacts/sleepd/
           shasum -a 256 .work/artifacts/sleepd/tb710fu-sleepd
-      - name: Build OPDTouchControl.app (PR #101 + charge limit + window shrink)
+      - name: Build OPDTouchControl.app (PR101 + charge limit + window shrink)
         if: (inputs.stage == '' || inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated') && hashFiles('tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh') != ''
         env:
           OPD_CODESIGN_ID: '-'
