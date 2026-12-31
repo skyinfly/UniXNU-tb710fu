@@ -44,8 +44,11 @@ extern "C" {
 #define TB710FU_BATTMGR_OP_REQUEST_NOTIFICATION 0x04u
 #define TB710FU_BATTMGR_OP_NOTIFICATION 0x07u
 #define TB710FU_BATTMGR_OP_BATTERY_GET 0x30u
+#define TB710FU_BATTMGR_OP_BATTERY_SET 0x31u
 #define TB710FU_BATTMGR_OP_USB_GET 0x32u
 #define TB710FU_BATTMGR_OP_USB_SET 0x33u
+#define TB710FU_BATTMGR_PROP_CHG_CTRL_LIM 10u
+#define TB710FU_BATTMGR_PROP_CHG_CTRL_LIM_MAX 11u
 #define TB710FU_BATTMGR_REQUEST_BYTES 24u
 #define TB710FU_BATTMGR_ENABLE_BYTES 28u
 
@@ -78,6 +81,13 @@ typedef struct {
     int32_t limit_port;
     uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
     int32_t limit_result;
+    /* Opt-in battery charge limit (0=off, 60..95=active threshold). Default 0 sends zero extra GLINK frames. */
+    uint8_t ctrl_max_due, ctrl_max_in_flight, ctrl_max_valid;
+    int32_t ctrl_max_ua;
+    uint8_t chg_limit_pct, chg_limit_paused;
+    uint8_t chg_limit_due, chg_limit_in_flight, chg_limit_tries;
+    uint32_t chg_limit_want_ua, chg_limit_sent_ua, chg_limit_sets;
+    int32_t chg_limit_result;
 } Tb710fuBattmgr;
 
 /* Tb710fuUsbInputStatus. A zero current reply is distinct from a missing
@@ -107,6 +117,9 @@ typedef struct {
     int battery_power_valid, usb_power_valid; /* fresh operands for each measurement */
     int usb_limit_ua, usb_max_ua, source_watts, pd_verified, input_suspended; /* -1 unavailable */
     int ctrl_limit_ua;            /* BATT_CHG_CTRL_LIM, the charger's charge current limit, 0 unknown */
+    int ctrl_limit_max_ua;        /* BATT_CHG_CTRL_LIM_MAX, 0 unknown */
+    int chg_limit_pct;            /* 0=off, 60..95=configured target threshold */
+    int chg_limit_paused;         /* 1 while charging is paused by hysteresis */
     int charge_type; /* BATTERY_GET/3 raw mode for this supply, -1 if unavailable */
 } Tb710fuBatterySnapshot;
 
@@ -114,6 +127,8 @@ enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 
 
 void tb710fu_battmgr_init(Tb710fuBattmgr *b);
 void tb710fu_battmgr_usb_session(Tb710fuBattmgr *b, uint32_t session);
+/* 0 disables the hysteresis charge limit (restoring ctrl_max_ua if paused); 60..95 enables it. */
+void tb710fu_battmgr_set_charge_limit(Tb710fuBattmgr *b, int pct);
 /* Invoke once on channel up and from the existing minute timer. Only a
  * known queue refusal permits a second attempt. The owner records the
  * synchronous send result before processing any incoming messages. */

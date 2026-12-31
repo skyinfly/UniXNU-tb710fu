@@ -22,6 +22,8 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <kern/clock.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -72,6 +74,70 @@ struct PowerSample {
 
 IOSimpleLock *gPowerSampleLock;
 PowerSample gPowerSample;
+
+struct ChargeLimitStatus {
+    uint32_t enabled, target, paused, sets;
+    int32_t ctrl_ua, max_ua, rc;
+};
+ChargeLimitStatus gChargeLimitStatus = {};
+volatile int32_t gChargeLimitTarget = 0;
+volatile uint32_t gChargeLimitPending = 0;
+IOInterruptEventSource *gBatteryInbox = nullptr;
+struct sysctl_oid gChargeLimitOid;
+struct sysctl_oid gChargeLimitStatusOid;
+
+int chargeLimitSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gChargeLimitTarget, __ATOMIC_ACQUIRE);
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 0 && (val < 60 || val > 95)) return EINVAL;
+    __atomic_store_n(&gChargeLimitTarget, val, __ATOMIC_RELEASE);
+    __atomic_store_n(&gChargeLimitPending, 1u, __ATOMIC_RELEASE);
+    if (IOInterruptEventSource *inbox = __atomic_load_n(&gBatteryInbox, __ATOMIC_ACQUIRE)) {
+        inbox->interruptOccurred(nullptr, nullptr, 0);
+    }
+    return 0;
+}
+
+int chargeLimitStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    ChargeLimitStatus st = {};
+    if (IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE)) {
+        IOSimpleLockLock(lock);
+        st = gChargeLimitStatus;
+        IOSimpleLockUnlock(lock);
+    }
+    char buf[160];
+    snprintf(buf, sizeof(buf), "enabled=%u target=%u paused=%u ctrl_ua=%d max_ua=%d sets=%u rc=%d",
+             st.enabled, st.target, st.paused, st.ctrl_ua, st.max_ua, st.sets, st.rc);
+    return sysctl_handle_string(oid, buf, sizeof(buf), req);
+}
+
+void registerChargeLimitSysctls() {
+    if (!gChargeLimitOid.oid_handler) {
+        auto &oid = gChargeLimitOid;
+        oid.oid_parent = &sysctl__kern_children;
+        oid.oid_number = OID_AUTO;
+        oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        oid.oid_name = "tb710fu_charge_limit";
+        oid.oid_handler = chargeLimitSysctl;
+        oid.oid_fmt = "I";
+        oid.oid_descr = "TB710FU battery charge limit percent (0=off, 60..95=on)";
+        oid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&oid);
+    }
+    if (!gChargeLimitStatusOid.oid_handler) {
+        auto &oid = gChargeLimitStatusOid;
+        oid.oid_parent = &sysctl__kern_children;
+        oid.oid_number = OID_AUTO;
+        oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        oid.oid_name = "tb710fu_charge_limit_status";
+        oid.oid_handler = chargeLimitStatusSysctl;
+        oid.oid_fmt = "A";
+        oid.oid_descr = "TB710FU battery charge limit hysteresis status";
+        oid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&oid);
+    }
+}
 
 bool hasSampleFields(uint32_t valid, uint32_t fields)
 {
@@ -267,6 +333,9 @@ class Tb710fuBattery : public IOPMPowerSource {
         withdrawBatteryData();
         tb710fu_battmgr_init(&bm);
         bm.sdp_limit_ua = sdpLimit;
+        if (const int keepLimit = __atomic_load_n(&gChargeLimitTarget, __ATOMIC_ACQUIRE)) {
+            tb710fu_battmgr_set_charge_limit(&bm, keepLimit);
+        }
     }
     void reportSubscription() {
         setProperty("Tb710fuNotifyAttempts", static_cast<uint32_t>(bm.notify_attempts), 32);
@@ -452,6 +521,12 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (symbol) setPSProperty(symbol, value ? kOSBooleanTrue : kOSBooleanFalse);
         OSSafeReleaseNULL(symbol);
     }
+    void string(const char *key, const char *value) {
+        const OSSymbol *symbol = OSSymbol::withCString(key);
+        OSString *str = OSString::withCString(value);
+        if (symbol && str) setPSProperty(symbol, str);
+        OSSafeReleaseNULL(str); OSSafeReleaseNULL(symbol);
+    }
     void recordRaw() {
         static const int fields[7] = {BmCapacity, BmGauge1Remaining, BmGauge1Full, BmGauge2Remaining, BmGauge2Full, BmTemperature, BmCurrent};
         for (unsigned i = 0; i < 7; ++i) native_battery_raw[i] = (bm.valid >> fields[i]) & 1 ? bm.value[fields[i]] : -999999;
@@ -509,6 +584,15 @@ class Tb710fuBattery : public IOPMPowerSource {
             const PowerSample sample = {s, bm.valid, bm.cycles_done, mach_absolute_time()};
             IOSimpleLockLock(lock);
             gPowerSample = sample;
+            gChargeLimitStatus = {
+                s.chg_limit_pct > 0 ? 1u : 0u,
+                (uint32_t)(s.chg_limit_pct > 0 ? s.chg_limit_pct : 0),
+                s.chg_limit_paused ? 1u : 0u,
+                bm.chg_limit_sets,
+                s.ctrl_limit_ua,
+                s.ctrl_limit_max_ua,
+                bm.chg_limit_result,
+            };
             IOSimpleLockUnlock(lock);
         }
         const bool presentKnown = s.charge_known || (bm.valid & (1u << BmPresent));
@@ -538,6 +622,8 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (s.cycles_valid) setCycleCount((unsigned)s.cycles);
         setTimeRemaining(s.remaining_min >= 0 ? s.remaining_min : 0xffff);
         if (publishCharge) flag("FullyCharged", s.fully_charged);
+        number("NotChargingReason", 0);
+        string("BatterySerialNumber", "TB710FU000001");
         number("InstantAmperage", s.current_ma);
         setProperty("Tb710fuPowerCycle", bm.cycles_done, 32);
         recordInterval("Tb710fuPowerCycleIntervalMs", lastPowerCycle);
@@ -671,6 +757,21 @@ class Tb710fuBattery : public IOPMPowerSource {
                 self->resetBatteryLink();
                 printf("TB710FU battery: channel down\n");
             }
+        }
+        if (__atomic_exchange_n(&gChargeLimitPending, 0u, __ATOMIC_ACQ_REL)) {
+            const int target = __atomic_load_n(&gChargeLimitTarget, __ATOMIC_ACQUIRE);
+            tb710fu_battmgr_set_charge_limit(&self->bm, target);
+            if (IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE)) {
+                IOSimpleLockLock(lock);
+                gChargeLimitStatus.enabled = target > 0 ? 1u : 0u;
+                gChargeLimitStatus.target = (uint32_t)(target > 0 ? target : 0);
+                gChargeLimitStatus.paused = self->bm.chg_limit_paused ? 1u : 0u;
+                gChargeLimitStatus.sets = self->bm.chg_limit_sets;
+                gChargeLimitStatus.max_ua = self->bm.ctrl_max_valid ? self->bm.ctrl_max_ua : 0;
+                gChargeLimitStatus.rc = self->bm.chg_limit_result;
+                IOSimpleLockUnlock(lock);
+            }
+            if (self->wasUp) self->handle(BmAnswer);
         }
         for (;;) {
             uint8_t data[kMessage];
@@ -834,6 +935,8 @@ public:
             return false;
         }
         native_battery_stats[0] = 2;
+        __atomic_store_n(&gBatteryInbox, inbox, __ATOMIC_RELEASE);
+        registerChargeLimitSysctls();
         inbox->interruptOccurred(nullptr, nullptr, 0);
         return true;
     }

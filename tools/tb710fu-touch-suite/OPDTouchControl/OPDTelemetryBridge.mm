@@ -591,6 +591,15 @@ static const char *const kTsensNames[49] = {
             if (sysctlbyname("kern.tb710fu_cover_closed", &cov, &covSz, NULL, 0) == 0) s.hallClosed = (cov != 0);
             int32_t ns = 0; size_t nsSz = sizeof(ns);
             if (sysctlbyname("kern.tb710fu_no_sleep", &ns, &nsSz, NULL, 0) == 0) s.hallEnable = (ns == 0);
+            char clBuf[160] = {0}; size_t clSz = sizeof(clBuf) - 1;
+            if (sysctlbyname("kern.tb710fu_charge_limit_status", clBuf, &clSz, NULL, 0) == 0) {
+                unsigned en = 0, tgt = 0, pau = 0;
+                if (sscanf(clBuf, "enabled=%u target=%u paused=%u", &en, &tgt, &pau) == 3) {
+                    s.chgLimitOn = (en != 0);
+                    s.chgLimitPct = (tgt >= 60 && tgt <= 95) ? (uint8_t)tgt : 80;
+                    s.chgLimitPaused = (pau != 0);
+                }
+            }
             // Read live battery telemetry from Tb710fuBattery (IOPMPowerSource)
             io_service_t pwr = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Tb710fuBattery"));
             if (pwr) {
@@ -782,8 +791,8 @@ static void *displayServices() {
     return writeSysctlInt("kern.tb710fu_pen_profile", manual) &&
            readSysctlInt("kern.tb710fu_pen_profile", -1) == (manual ? 1 : 0);
 }
-- (int32_t)readChargeLimit { return readSysctlInt("kern.opd2515.charge_limit", 0); }
-- (BOOL)setChargeLimit:(int32_t)value { return writeSysctlInt("kern.opd2515.charge_limit", value); }
+- (int32_t)readChargeLimit { return readSysctlInt("kern.tb710fu_charge_limit", 0); }
+- (BOOL)setChargeLimit:(int32_t)value { return writeSysctlInt("kern.tb710fu_charge_limit", value); }
 - (BOOL)readHallEnable {
     int32_t v = readSysctlInt("kern.opd2515.hall_enable", -1);
     if (v >= 0) return v != 0;
