@@ -64,14 +64,14 @@ uint32_t native_aks_lock_state(void)
     return (uint32_t)cached;
 }
 
-/* On macOS with aks-keybag=1 (AppleKeyStoreState #13), answer per-user bag handles
- * directly (aks-user-notfound=0) so LocalAuthentication verifies passcodes through
- * MKBVerifyACMPasswordWithContext (selector 42) instead of falling back to OD+ACM. */
+/* On macOS, default aks-user-notfound=1 so LocalAuthentication verifies login
+ * passwords through PAM/OpenDirectory when /private/var/.unixnu-aks-keybag-v1 is
+ * absent (upgraded systems). Override with aks-user-notfound=0 to query selector 42. */
 int native_aks_per_user_not_found(void)
 {
     static int cached = -2;
     if (cached == -2) {
-        int mode = 0;
+        int mode = 1;
         unsigned value = 0;
         if (PE_parse_boot_argn("aks-user-notfound", &value, sizeof(value))) {
             mode = (value != 0) ? 1 : 0;
@@ -96,12 +96,13 @@ int native_aks_per_user_enabled(void)
     return cached;
 }
 
-/* Soft screen-lock flag for loginwindow wake Lock Screen UI (override aks-screen-lock=0|1). */
+/* Soft screen-lock flag for loginwindow wake Lock Screen UI (default OFF on macOS
+ * since MKBDeviceSetGracePeriod is unimplemented and hard-codes gp=0; override aks-screen-lock=0|1). */
 int native_aks_soft_screen_lock(void)
 {
     static int cached = -2;
     if (cached == -2) {
-        int mode = 1;
+        int mode = 0;
         unsigned value = 0;
         if (PE_parse_boot_argn("aks-screen-lock", &value, sizeof(value))) {
             mode = (value != 0) ? 1 : 0;

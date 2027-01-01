@@ -230,6 +230,10 @@ final class OPDTelemetryStore: ObservableObject {
         for action in ["pen", "doubleTap"] {
             if let on = prefs.object(forKey: "TB." + action) as? Bool { setAccessory(action, on) }
         }
+        let savedLimit = prefs.integer(forKey: "TB.chargeLimit")
+        if savedLimit >= 60 && savedLimit <= 95 {
+            setChargeLimit(enabled: true, pct: savedLimit)
+        }
         refreshSwitchesFromKernel()
         startPenMonitoring()
     }
@@ -394,6 +398,7 @@ final class OPDTelemetryStore: ObservableObject {
         if bridge.setChargeLimit(val) {
             chargeLimitOn = enabled
             chargeLimitPct = targetPct
+            UserDefaults.standard.set(enabled ? targetPct : 0, forKey: "TB.chargeLimit")
             controlDidChange()
         }
     }

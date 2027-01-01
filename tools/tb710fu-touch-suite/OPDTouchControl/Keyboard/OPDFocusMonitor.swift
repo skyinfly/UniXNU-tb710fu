@@ -1458,6 +1458,7 @@ final class OPDFocusMonitor {
 
     struct AvoidedWindowRecord: @unchecked Sendable {
         let windowElement: AXUIElement
+        let appElement: AXUIElement
         let pid: pid_t
         let originalFrameAppKit: CGRect
         let appliedFrameAppKit: CGRect
@@ -1465,28 +1466,83 @@ final class OPDFocusMonitor {
 
     private var avoidedWindow: AvoidedWindowRecord?
 
-    /// Attempts to gently lift/shrink the currently focused window via Accessibility so
-    /// `focusedFrame.minY >= keyboardFrame.maxY + 16pt` without stealing focus.
-    func applyDockedWindowAvoidance(keyboardFrameAppKit: CGRect, focusedFrameAppKit: CGRect) {
-        guard AXIsProcessTrusted(), let elem = lastFocusedElement,
-              let scr = opdBuiltinNSScreen(),
-              scr.frame.intersects(focusedFrameAppKit) else { return }
-        let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? scr.frame.maxY
-        let visibleAppKit = scr.visibleFrame
+    /// Attempts to gently lift/shrink the currently focused or frontmost window via Accessibility
+    /// so the docked virtual keyboard does not cover it without stealing focus.
+    func applyDockedWindowAvoidance(
+        keyboardFrameAppKit: CGRect,
+        focusedFrameAppKit: CGRect,
+        preferFrontmostWindowFallback: Bool = false
+    ) {
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let targetPid: pid_t = (lastFocusedPID != 0 && lastFocusedPID != selfPid) ? lastFocusedPID : frontPid
+        guard AXIsProcessTrusted(),
+              targetPid != 0, targetPid != selfPid,
+              let scr = opdBuiltinNSScreen() else { return }
+        if !focusedFrameAppKit.isEmpty && !scr.frame.intersects(focusedFrameAppKit) { return }
         // A local double-tap may target OPD while an old external activation
         // is still recorded. Never resize OPD during grouped Form expansion.
-        let pid = lastFocusedPID
-        guard opdCanAdjustFocusedWindow(active: activePID, focused: pid,
-                                        own: ProcessInfo.processInfo.processIdentifier) else { return }
+        guard opdCanAdjustFocusedWindow(active: activePID, focused: targetPid, own: selfPid) else { return }
+        let ignoredBundles: Set<String> = [
+            "com.apple.loginwindow", "com.apple.dock", "com.apple.Spotlight",
+            "com.apple.notificationcenterui", "com.apple.controlcenter",
+            "com.apple.ScreenSaver.Engine", "com.apple.SecurityAgent",
+            "com.apple.coreservices.uiagent", "com.apple.UserNotificationCenter",
+        ]
+        if let bid = NSRunningApplication(processIdentifier: targetPid)?.bundleIdentifier,
+           ignoredBundles.contains(bid) {
+            return
+        }
+        let knownElem: AXUIElement? = (lastFocusedPID == targetPid) ? lastFocusedElement : nil
+        let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? scr.frame.maxY
+        let visibleAppKit = scr.visibleFrame
         axQueue.async { [weak self] in
-            var owner: pid_t = 0
-            guard AXUIElementGetPid(elem, &owner) == .success, owner == pid else { return }
-            var winRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(elem, kAXWindowAttribute as CFString, &winRef) == .success,
-                  let wf = winRef, CFGetTypeID(wf) == AXUIElementGetTypeID() else { return }
-            let winEl = wf as! AXUIElement
-            guard AXUIElementGetPid(winEl, &owner) == .success, owner == pid else { return }
-            AXUIElementSetMessagingTimeout(winEl, 0.04)
+            let appEl = AXUIElementCreateApplication(targetPid)
+            AXUIElementSetMessagingTimeout(appEl, 0.06)
+
+            var resolvedWin: AXUIElement?
+            if let elem = knownElem, Self.externalOwner(elem) == targetPid {
+                var winRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(elem, kAXWindowAttribute as CFString, &winRef) == .success,
+                   let wf = winRef, CFGetTypeID(wf) == AXUIElementGetTypeID() {
+                    let candidate = wf as! AXUIElement
+                    if Self.externalOwner(candidate) == targetPid {
+                        resolvedWin = candidate
+                    }
+                }
+            }
+            if resolvedWin == nil {
+                for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+                    var winRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(appEl, attr as CFString, &winRef) == .success,
+                       let wf = winRef, CFGetTypeID(wf) == AXUIElementGetTypeID() {
+                        let candidate = wf as! AXUIElement
+                        if Self.externalOwner(candidate) == targetPid {
+                            resolvedWin = candidate
+                            break
+                        }
+                    }
+                }
+            }
+            if resolvedWin == nil {
+                var listRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &listRef) == .success,
+                   let arr = listRef as? [AXUIElement] {
+                    for w in arr {
+                        AXUIElementSetMessagingTimeout(w, 0.06)
+                        guard Self.externalOwner(w) == targetPid else { continue }
+                        let r = Self.copyStringAttrStatic(w, attr: kAXRoleAttribute) ?? ""
+                        let sr = Self.copyStringAttrStatic(w, attr: kAXSubroleAttribute) ?? ""
+                        let min = Self.copyBoolAttrStatic(w, attr: kAXMinimizedAttribute) ?? false
+                        if !min && (r.isEmpty || r == "AXWindow") && (sr.isEmpty || sr == "AXStandardWindow") {
+                            resolvedWin = w
+                            break
+                        }
+                    }
+                }
+            }
+            guard let winEl = resolvedWin else { return }
+            AXUIElementSetMessagingTimeout(winEl, 0.06)
 
             let role = Self.copyStringAttrStatic(winEl, attr: kAXRoleAttribute) ?? ""
             let subrole = Self.copyStringAttrStatic(winEl, attr: kAXSubroleAttribute) ?? ""
@@ -1496,8 +1552,10 @@ final class OPDFocusMonitor {
                   (subrole.isEmpty || subrole == "AXStandardWindow") else { return }
 
             var posSettable = DarwinBoolean(false)
-            guard AXUIElementIsAttributeSettable(winEl, kAXPositionAttribute as CFString, &posSettable) == .success,
-                  posSettable.boolValue else { return }
+            let canSetPos = AXUIElementIsAttributeSettable(winEl, kAXPositionAttribute as CFString, &posSettable) == .success && posSettable.boolValue
+            var sizeSettable = DarwinBoolean(false)
+            let canSetSize = AXUIElementIsAttributeSettable(winEl, kAXSizeAttribute as CFString, &sizeSettable) == .success && sizeSettable.boolValue
+            guard canSetPos || canSetSize else { return }
 
             guard let curQuartz = Self.copyRectAttrStatic(winEl) else { return }
             let curAppKit = opdQuartzToAppKitRect(curQuartz, primaryScreenMaxY: primaryMaxY)
@@ -1505,13 +1563,44 @@ final class OPDFocusMonitor {
             guard opdShouldAdaptWindowOnBuiltinRotation(
                 windowFrameAppKit: curAppKit, builtinScreenFrame: visibleAppKit
             ) else { return }
+            let effFocusedAppKit: CGRect
+            let clearance: CGFloat
+            if !focusedFrameAppKit.isEmpty {
+                effFocusedAppKit = focusedFrameAppKit
+                clearance = 16.0
+            } else if preferFrontmostWindowFallback {
+                effFocusedAppKit = CGRect(
+                    x: curAppKit.minX,
+                    y: curAppKit.minY,
+                    width: curAppKit.width,
+                    height: min(44.0, curAppKit.height)
+                )
+                clearance = 6.0
+            } else {
+                return
+            }
             guard let plan = OPDViewportAvoidancePlanner.planDockedAvoidance(
                 windowFrame: curAppKit,
-                focusedFrame: focusedFrameAppKit,
+                focusedFrame: effFocusedAppKit,
                 keyboardFrame: keyboardFrameAppKit,
                 visibleScreenFrame: visibleAppKit,
-                clearance: 16.0
+                clearance: clearance
             ) else { return }
+            if plan.didShrink && !canSetSize { return }
+
+            let enhancedAttr = "AXEnhancedUserInterface" as CFString
+            var hadEnhanced = false
+            var enhRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, enhancedAttr, &enhRef) == .success,
+               let n = enhRef as? NSNumber, n.boolValue {
+                hadEnhanced = true
+                AXUIElementSetAttributeValue(appEl, enhancedAttr, kCFBooleanFalse)
+            }
+            defer {
+                if hadEnhanced {
+                    AXUIElementSetAttributeValue(appEl, enhancedAttr, kCFBooleanTrue)
+                }
+            }
 
             let targetQuartz = opdAppKitToQuartzRect(plan.newWindowFrame, primaryScreenMaxY: primaryMaxY)
             Self.setRectAttrStatic(winEl, quartzRect: targetQuartz, updateSize: plan.didShrink)
@@ -1522,7 +1611,8 @@ final class OPDFocusMonitor {
 
             let rec = AvoidedWindowRecord(
                 windowElement: winEl,
-                pid: pid,
+                appElement: appEl,
+                pid: targetPid,
                 originalFrameAppKit: curAppKit,
                 appliedFrameAppKit: actualAppKit
             )
@@ -1539,19 +1629,37 @@ final class OPDFocusMonitor {
     func restoreDockedWindowAvoidance() {
         guard let rec = avoidedWindow else { return }
         avoidedWindow = nil
-        guard let scr = NSScreen.screens.first ?? NSScreen.main else { return }
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        guard rec.pid != selfPid,
+              let scr = NSScreen.screens.first ?? NSScreen.main else { return }
         let primaryMaxY = scr.frame.maxY
         axQueue.async {
             guard Self.externalOwner(rec.windowElement) == rec.pid else { return }
-            AXUIElementSetMessagingTimeout(rec.windowElement, 0.04)
+            AXUIElementSetMessagingTimeout(rec.windowElement, 0.06)
+            AXUIElementSetMessagingTimeout(rec.appElement, 0.06)
             guard let curQuartz = Self.copyRectAttrStatic(rec.windowElement) else { return }
             let curAppKit = opdQuartzToAppKitRect(curQuartz, primaryScreenMaxY: primaryMaxY)
             guard let restoreAppKit = OPDViewportAvoidancePlanner.planDockedRestore(
                 originalFrame: rec.originalFrameAppKit,
                 appliedFrame: rec.appliedFrameAppKit,
                 currentFrame: curAppKit,
-                tolerance: 6.0
+                tolerance: 12.0
             ) else { return }
+
+            let enhancedAttr = "AXEnhancedUserInterface" as CFString
+            var hadEnhanced = false
+            var enhRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(rec.appElement, enhancedAttr, &enhRef) == .success,
+               let n = enhRef as? NSNumber, n.boolValue {
+                hadEnhanced = true
+                AXUIElementSetAttributeValue(rec.appElement, enhancedAttr, kCFBooleanFalse)
+            }
+            defer {
+                if hadEnhanced {
+                    AXUIElementSetAttributeValue(rec.appElement, enhancedAttr, kCFBooleanTrue)
+                }
+            }
+
             let restoreQuartz = opdAppKitToQuartzRect(restoreAppKit, primaryScreenMaxY: primaryMaxY)
             let sizeChanged = abs(restoreAppKit.width - curAppKit.width) > 1.0 ||
                               abs(restoreAppKit.height - curAppKit.height) > 1.0

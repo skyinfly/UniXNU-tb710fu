@@ -45,3 +45,6 @@
 0054-tb710fu-rtc-utc-provider.patch
 0055-tb710fu-pen-sleep-display-tickle.patch
 0056-tb710fu-jit-aprr-wx-and-proc-translated.patch
+0057-tb710fu-firmlink-parent-and-preboot-case.patch
+0058-tb710fu-text-fixup-max-64.patch
+0059-tb710fu-cs-bitmap-skip-text-fixup-pages.patch
