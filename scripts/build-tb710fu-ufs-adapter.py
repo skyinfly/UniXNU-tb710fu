@@ -43,11 +43,15 @@ def sha(path):
 
 
 def stage_source(upstream_source, stage, patches=PATCHES):
+    stage_component(upstream_source, stage, PIN, patches)
+
+
+def stage_component(upstream_source, stage, revision, patches):
     # Export the pinned commit, so host checks and kernel compilation cannot
     # accidentally include local cache edits, untracked files or CRLF checkout differences.
     stage = Path(stage).resolve()
     if stage.exists() and any(stage.iterdir()):
-        raise ValueError(f'UFS staging directory is not empty: {stage}')
+        raise ValueError(f'Storage staging directory is not empty: {stage}')
     # git apply in a subdirectory silently skips paths outside the repository
     # prefix, even with --check or --no-index. TMPDIR can be inside a checkout.
     # Isolate the exported tree and discard repository overrides inherited
@@ -56,7 +60,7 @@ def stage_source(upstream_source, stage, patches=PATCHES):
     env = {key: value for key, value in os.environ.items() if key not in local_vars}
     env['GIT_NO_REPLACE_OBJECTS'] = '1'
     git = ['git', '-c', 'core.autocrlf=false', '-c', 'core.eol=lf']
-    archive = subprocess.check_output([*git, '-C', str(upstream_source), 'archive', PIN], env=env)
+    archive = subprocess.check_output([*git, '-C', str(upstream_source), 'archive', revision], env=env)
     with tarfile.open(fileobj=io.BytesIO(archive)) as source_archive:
         source_archive.extractall(stage, filter='data')
     env['GIT_CEILING_DIRECTORIES'] = str(stage.parent)
