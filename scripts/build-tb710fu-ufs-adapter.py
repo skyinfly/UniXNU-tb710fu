@@ -15,6 +15,12 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = '8f7ea0f20edef952a62233275c2e1ac659f281e2'
+DPU_SLOTS = ROOT / 'patches/ufs/0017-tb710fu-dpu-8slots.patch'
+# 0017 keeps its filename in the external-display series. Its guarded map
+# needs a different tail length. git apply --check validates the actual body.
+DPU_SPAN = ('0022-tb710fu-dpu-guarded-span.patch'
+            if b'+  const uint64_t guardPte =' in DPU_SLOTS.read_bytes()
+            else '0022-tb710fu-dpu-mapped-span.patch')
 PATCHES = (
     # Unified TB710FU SM8650 UFS 4.0 adapter on upstream ShengUfs@8f7ea0f2:
     # 32-slot IRQ-driven completion, zero-copy DMA, 16-slot bounce pool, adaptive spin,
@@ -23,11 +29,12 @@ PATCHES = (
     ROOT / 'patches/ufs/0014-tb710fu-split-root-data-partition.patch',
     ROOT / 'patches/ufs/0015-tb710fu-atomic-slot-count.patch',
     ROOT / 'patches/ufs/0016-tb710fu-stream-prdt.patch',
-    ROOT / 'patches/ufs/0017-tb710fu-dpu-8slots.patch',
+    DPU_SLOTS,
     ROOT / 'patches/ufs/0018-tb710fu-read-pipeline-16k.patch',
     ROOT / 'patches/ufs/0019-tb710fu-lun4-boot-successful.patch',
     ROOT / 'patches/ufs/0020-tb710fu-prdt-match-translation-granule.patch',
     ROOT / 'patches/ufs/0021-tb710fu-drain-pipelined-reads-on-remap.patch',
+    ROOT / 'patches/ufs' / DPU_SPAN,
 )
 
 
@@ -60,6 +67,15 @@ def stage_source(upstream_source, stage, patches=PATCHES):
 
 
 def run_host_tests(stage, output_dir, patches=PATCHES):
+    # Exercise the exact staged mapper with host lock, clean and TLB hooks.
+    text = (stage / 'NativeUfs.cpp').read_text(encoding='utf-8')
+    start = text.index('constexpr uint32_t kDpuWindow =')
+    end = text.index('static IOLock *gDpuLock;', start) + len('static IOLock *gDpuLock;')
+    body = text.index('extern "C" uint32_t native_ufs_dpu_map (')
+    stop = text.index('\n}', body) + 2
+    tests = stage / 'tests'
+    (tests / 'DpuSpanImpl.h').write_text(text[start:end] + '\n' + text[body:stop] + '\n', encoding='utf-8')
+    (tests / 'DpuSpan.cpp').write_bytes((ROOT / 'tests/tb710fu-dpu-span.cpp').read_bytes())
     # The kernel build prepends the Linux Darwin toolchain to PATH. Its `as` is a
     # clang wrapper that passes GNU as options through to clang, so the host g++
     # driver dies on its own `--64`. Host tests are plain Linux executables and
@@ -73,6 +89,7 @@ def run_host_tests(stage, output_dir, patches=PATCHES):
               'board_patches': [{'path': str(p.relative_to(ROOT)), 'sha256': sha(p)} for p in patches]}
     for name, suffix, flags in (
         ('SmmuTakeover', '', []),
+        ('DpuSpan', '', []),
         ('RootCommands', '', []),
         ('RootCommands', '-16k', ['-DXNU_ARM64_16K_PAGES=1']),
     ):
