@@ -92,7 +92,7 @@ int main() {
 #include "../GopPanelPower.h"
 using IOLock = int;
 IOLock lockWord;
-bool held, quiet, withFirmware, canStart, canAck;
+bool held, quiet, withFirmware, canStart, canAck, idle, failStop;
 unsigned stops, starts, acks, pauses;
 uint32_t gSleepScanoutStoppedMask;
 char gSleepScanoutReport[160], gSleepSuspendReport[192];
@@ -115,6 +115,7 @@ bool sleepToggleScanout(bool stop) {
     if (stop) {
         assert(!gSleepScanoutStoppedMask);
         ++stops;
+        if (failStop || idle) return idle;
         gSleepScanoutStoppedMask = 3;
         return true;
     }
@@ -126,15 +127,39 @@ bool sleepToggleScanout(bool stop) {
 """
         source += part("../GopDisplaySupport.cpp", "static unsigned dsiSendShortDcsRetry(",
                        'extern "C" bool tb710fu_touch_has_fw(')
-        source += part("../GopDisplaySupport.cpp", 'extern "C" void tb710fu_gop_sleep_suspend(',
+        suspend = part("../GopDisplaySupport.cpp", 'extern "C" void tb710fu_gop_sleep_suspend(',
                        '/* Lenovo TB710FU NT36532 HFP-DFPS')
+        # An external display may still own the panel after the release request.
+        # Exercise that path only when the driver has the panel loan interface.
+        if "tb710fu_dp_exit_exclusive();" in suspend:
+            source += r"""
+#define TEST_DP_LOAN 1
+bool gLentToDp;
+unsigned releases;
+void tb710fu_dp_exit_exclusive() {
+    assert(!held);
+    ++releases;
+}
+"""
+        source += suspend
         source += r"""
 int main() {
     bool ready = false;
     tb710fu_gop_sleep_suspend(); // no firmware, no DCS/INTF stop
     assert(tb710fu_gop_sleep_resume() && !stops && !acks);
+    assert(!tb710fu_gop_scanout_stops());
     withFirmware = true;
+#ifdef TEST_DP_LOAN
+    gLentToDp = true;
+    const auto previous = releases;
     tb710fu_gop_sleep_suspend();
+    assert(releases == previous + 1 && !held && !quiet && !stops);
+    assert(!tb710fu_gop_scanout_stops());
+    gLentToDp = false;
+#endif
+    tb710fu_gop_sleep_suspend();
+    tb710fu_gop_sleep_suspend();
+    assert(tb710fu_gop_scanout_stops() == 1);
     assert(!tb710fu_gop_retry_on_power(&ready) && quiet);
     canAck = true;
     assert(!tb710fu_gop_sleep_resume() && !quiet && starts == 2 && acks == 1);
@@ -148,6 +173,17 @@ int main() {
     assert(tb710fu_gop_retry_on_power(&ready) && ready && acks == 8);
     assert(!tb710fu_gop_retry_on_power(&ready) && !quiet && !held && starts == 3);
     assert(tb710fu_gop_sleep_resume() && acks == 8); // second resume source
+    assert(tb710fu_gop_scanout_stops() == 1);
+    idle = true;
+    tb710fu_gop_sleep_suspend();
+    assert(tb710fu_gop_sleep_resume() && tb710fu_gop_scanout_stops() == 1);
+    idle = false;
+    failStop = true;
+    tb710fu_gop_sleep_suspend();
+    assert(tb710fu_gop_sleep_resume() && tb710fu_gop_scanout_stops() == 1);
+    failStop = false;
+    tb710fu_gop_sleep_suspend();
+    assert(tb710fu_gop_sleep_resume() && tb710fu_gop_scanout_stops() == 2);
 }
 """
         self.compile_and_run(source)
@@ -160,6 +196,8 @@ int main() {
 #include "Tb710fuStandby.h"
 using IOLock = int;
 IOLock lockWord;
+IOLock fwGate, *gTouchFwLock = &fwGate;
+unsigned drains;
 bool locked, fail, gBlProbed = true, gBlEnabled = true, gAutoJumpNext;
 bool closed, panelReady = true, scanout = true;
 uint32_t gBlPowerGen, gBlPanelOff, native_legacy_panel_off, gBlSleeps, gBlWakes;
@@ -167,7 +205,11 @@ uint32_t gBlNativeOwnsOff, gBlNativeSuppressedLogged, gBlNativeZero;
 int gBlLastResult;
 enum { kOpPowerOn, kOpPowerOff, kOpProbe };
 IOLock *ensure_bl_lock() { return &lockWord; }
-void IOLockLock(IOLock *) { assert(!locked); locked = true; }
+void IOLockLock(IOLock *lock) {
+    assert(!locked);
+    if (lock == gTouchFwLock) ++drains;
+    locked = true;
+}
 void IOLockUnlock(IOLock *) { assert(locked); locked = false; }
 int run_backlight_op(int op, unsigned) {
     assert(locked && (op != kOpPowerOn || scanout));
@@ -210,7 +252,10 @@ bool gTorchBoardRestored;
 void (*tb710fu_lpm_exit_masked)();
 void *gKeysDevice;
 bool standbyCoverClosed() { return closed; }
-void (*tb710fu_gop_sleep_suspend)() = [] { scanout = false; };
+void (*tb710fu_gop_sleep_suspend)() = [] {
+    assert(!locked && drains == gStandbyWill && gTouchResume.parked(gTouchResume.ticket()));
+    scanout = false;
+};
 bool (*tb710fu_gop_sleep_resume)() = [] { return scanout = panelReady; };
 bool (*tb710fu_gop_retry_on_power)(bool *) = [](bool *ready) {
     if (scanout) return false;
@@ -271,6 +316,7 @@ int main() {
     assert(!pwrSleepDeadlineNs && !sysSleepDeadlineNs && !holdUntilNs);
     assert(!wakePromoteRetryNs && !wakePromoteReason);
     restoreStandby();
+    assert(drains == 1);
     assert(!touchWakes && gTouchResume.parked(gTouchResume.ticket()));
     gWakeByPower = 1;
     armcpu_sleep_stats.last_reason = ArmcpuWakeSource;
@@ -346,12 +392,15 @@ int main() {
 #include <cassert>
 #include <cstring>
 #include "Tb710fuStandby.h"
+#include "Tb710fuNvt.h"
 Tb710fuTouchResume gTouchResume{};
-bool gStop, dark, darkAtSettle, parkAtRead;
-enum { TB710FU_NVT_OK, TB710FU_NVT_EVENT_BUF, TB710FU_NVT_EVENT_BUF_E };
-struct tb710fu_nvt_fw_info {};
+bool gStop, dark, darkAtSettle, parkAtRead, parkAtPrefix;
 struct Chip { unsigned event_buf; } gChip{TB710FU_NVT_EVENT_BUF};
-unsigned reads, reloads, goodBuffer, lastRecoveryMach;
+unsigned reads, reloads, goodBuffer, stops, handledStops;
+bool fwBlocked, gTouchFwLock = true, gTouchFw, gTouchFwBytes;
+struct TouchBusGuard { TouchBusGuard() {} ~TouchBusGuard() {} };
+struct { unsigned stops, info, prefix; } gTouchWake;
+uint32_t (*tb710fu_gop_scanout_stops)() = [] { return stops; };
 bool tb710fu_backlight_is_off() { return dark; }
 void IOSleep(unsigned ms) { assert(ms == 35); dark = darkAtSettle; }
 int tb710fu_nvt_read_fw_info(Chip *, unsigned buf, tb710fu_nvt_fw_info *) {
@@ -359,14 +408,27 @@ int tb710fu_nvt_read_fw_info(Chip *, unsigned buf, tb710fu_nvt_fw_info *) {
     if (parkAtRead) gTouchResume.park(false);
     return goodBuffer == buf ? TB710FU_NVT_OK : -1;
 }
-unsigned mach_absolute_time() { return 42; }
-void recoverTouchController(const char *why) { assert(!strcmp(why, "resume")); ++reloads; }
+int tb710fu_nvt_read(Chip *, unsigned, uint8_t *, size_t) {
+    if (parkAtPrefix) gTouchResume.park(false);
+    return TB710FU_NVT_OK;
+}
+tb710fu_nvt_prefix tb710fu_nvt_prefix_kind(const uint8_t *, size_t) { return TB710FU_NVT_ZERO; }
+"""
+        source += part("Tb710fuInputProbe.cpp", "enum class TouchRepair", "// Only the touch worker issues SPI")
+        source += r"""
+TouchRepair lastCause;
+bool recoverTouchController(uint32_t ticket, TouchRepair cause) {
+    if (!touchCycleLit(ticket) || !gTouchResume.consume(ticket)) return false;
+    ++reloads;
+    lastCause = cause;
+    return true;
+}
 bool run() {
     const auto touchTicket = gTouchResume.ticket();
     do {
         if (gTouchResume.phase(touchTicket) == Tb710fuTouchResume::Pending) {
 """
-        source += part("Tb710fuInputProbe.cpp", "// Allow NT36532 TDDI clocks", "struct tb710fu_nvt_point rawPoints")
+        source += part("Tb710fuInputProbe.cpp", "// Allow NT36532 TDDI clocks", "        if (fwBlocked) {\n            // Partial SRAM")
         source += r"""
         return true;
     } while (false);
@@ -388,8 +450,28 @@ int main() {
     assert(!run() && reads == 3 && !reloads && gTouchResume.parked(gTouchResume.ticket()));
     parkAtRead = false;
     assert(gTouchResume.ready(gTouchResume.ticket()));
-    assert(!run() && reloads == 1 && lastRecoveryMach == 42);
+    assert(!run() && reloads == 1 && lastCause == TouchRepair::MissingInfo);
     assert(run() && reloads == 1);
+    goodBuffer = gChip.event_buf;
+    gTouchFw = gTouchFwBytes = true;
+    gTouchResume.park(true);
+    assert(gTouchResume.ready(gTouchResume.ticket()));
+    ++stops;
+    parkAtPrefix = true;
+    assert(!run() && reloads == 1 && !handledStops);
+    parkAtPrefix = false;
+    assert(gTouchResume.ready(gTouchResume.ticket()));
+    assert(!run() && reloads == 2 && lastCause == TouchRepair::AfterScanout);
+    assert(gTouchWake.stops == 1 && gTouchWake.info == 1 && gTouchWake.prefix == TB710FU_NVT_ZERO);
+    assert(run() && reloads == 2);
+    gTouchResume.park(false);
+    assert(gTouchResume.ready(gTouchResume.ticket()));
+    assert(run() && reloads == 2); // no further stop
+    gTouchFw = gTouchFwBytes = false;
+    ++stops;
+    gTouchResume.park(true);
+    assert(gTouchResume.ready(gTouchResume.ticket()));
+    assert(run() && reloads == 2); // healthy controller without an image
 }
 """
         self.compile_and_run(source)

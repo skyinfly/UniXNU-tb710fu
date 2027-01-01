@@ -2495,6 +2495,14 @@ static unsigned dsiSendShortDcsRetry(uint8_t cmd)
     return rc;
 }
 
+// An acknowledged DCS command alone does not tell the touch worker if an
+// active timing engine actually stopped. Count only a new, verified stop.
+static uint32_t gScanoutStops;
+extern "C" uint32_t tb710fu_gop_scanout_stops(void)
+{
+    return __atomic_load_n(&gScanoutStops, __ATOMIC_ACQUIRE);
+}
+
 extern "C" bool tb710fu_touch_has_fw(void) __attribute__((weak_import));
 
 extern "C" void tb710fu_gop_sleep_suspend(void)
@@ -2511,8 +2519,10 @@ extern "C" void tb710fu_gop_sleep_suspend(void)
         const unsigned rc = gPanelPower.suspend(dsiSendShortDcsRetry, tb710fu_vblank_switch_quiet);
         // A second sleep can follow a failed start. Keep the saved timing
         // state for the next wake instead of sampling the stopped engines.
-        const bool stopped = __atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE) ||
-                             sleepToggleScanout(true);
+        const bool parked = __atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE) != 0u;
+        const bool stopped = parked || sleepToggleScanout(true);
+        if (!parked && stopped && __atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE))
+            __atomic_add_fetch(&gScanoutStops, 1u, __ATOMIC_RELEASE);
         snprintf(gSleepSuspendReport, sizeof(gSleepSuspendReport),
                  "sus dcs28=%u sc=%u (%s)", rc, stopped ? 1u : 0u, gSleepScanoutReport);
     }
