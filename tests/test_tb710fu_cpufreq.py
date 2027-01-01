@@ -629,6 +629,77 @@ int main() {
 }
 """)
 
+    def test_ddr_time_peak_caps_and_retry(self):
+        self.run_cpp(r"""
+using namespace TbPower;
+constexpr unsigned kDdrLevels = 10;
+struct { unsigned curLevel; } gDdr{9};
+unsigned sends;
+bool failed;
+bool sendCpuDdrVote(unsigned level) {
+    ++sends;
+    assert(level < kDdrLevels && level != gDdr.curLevel);
+    if (!failed) gDdr.curLevel = level;
+    return !failed;
+}
+DdrVoteWindow ddrWindow{};
+unsigned sample(unsigned wantDdr, uint64_t dtMs, bool fastPoll = false,
+                int mode = Balanced, bool screenOff = false, uint32_t cycle = 0,
+                unsigned thermalTaperPm = 0, bool hotGaming = false) {
+    const uint64_t ns = dtMs * 1000000ull;
+""" + section("                unsigned capDdr =", "            }\n            IOLockUnlock(gLock);") + r"""
+    return gDdr.curLevel;
+}
+int main() {
+    for (unsigned ms : {1u, 6u, 16u, 24u, 32u, 37u}) {
+        for (bool fast : {true, false}) {
+            ddrWindow = {};
+            sends = 0;
+            gDdr.curLevel = 9;
+            const unsigned budget = fast ? 192 : 64;
+            for (unsigned t = ms; t < budget; t += ms) assert(sample(0, ms, fast) == 9);
+            assert(!sends && sample(0, ms, fast) == 0 && sends == 1);
+            assert(sample(9, 1, fast) == 9 && sends == 2);
+        }
+    }
+    // A short final lull must not erase the peak which preceded it.
+    assert(sample(3, 24) == 9 && sample(6, 24) == 9 && sample(0, 24) == 6);
+    assert(sample(0, 32) == 6);
+    failed = true;
+    assert(sample(0, 32) == 6);
+    failed = false;
+    assert(sample(2, 1) == 2);
+    assert(sample(9, 1) == 9);
+    assert(sample(7, 60) == 9 && sample(1, 600, false, Balanced, false, 2) == 9);
+    assert(sample(1, 63, false, Balanced, false, 2) == 9);
+    assert(sample(0, 1, false, Balanced, false, 2) == 1);
+    assert(sample(9, 6, true) == 9);
+    assert(sample(9, 6, true, Balanced, false, 0, 875) == 8);
+    assert(sample(9, 6, true, Performance, false, 0, 875, true) == 9);
+    assert(sample(9, 1, true, Saver) == 6);
+    assert(sample(5, 63, false, Saver) == 6);
+    assert(sample(0, 5, false, Balanced) == 6);
+    assert(sample(0, 64, false, Balanced) == 0);
+    assert(sample(9, 1, false, Saver, true) == 2);
+    assert(sample(0, 1, false, Saver, true) == 0);
+    assert(sample(9, 250, false, Balanced, true) == 2);
+    assert(sample(0, 180) == 2); // interrupted dark wait
+    assert(sample(0, 63) == 2);
+    failed = true;
+    const unsigned before = sends;
+    assert(sample(0, 1) == 2 && sample(0, 1) == 2);
+    for (unsigned i = 0; i < 63; ++i) assert(sample(0, 1) == 2);
+    assert(sends == before + 2);
+    failed = false;
+    assert(sample(0, 1) == 0 && sends == before + 3);
+    assert(sample(9, 1) == 9);
+    failed = true;
+    assert(sample(0, 64) == 9 && sample(0, 1) == 9);
+    failed = false;
+    assert(sample(9, 1, false, Balanced, false, 0, 875) == 8);
+}
+""")
+
 
 if __name__ == "__main__":
     unittest.main()

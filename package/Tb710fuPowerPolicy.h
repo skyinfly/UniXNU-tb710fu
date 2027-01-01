@@ -300,6 +300,55 @@ struct SustainedLoad {
         return ticks[1] == peerSamples || ticks[2] == peerSamples || ticks[3] == peerSamples;
     }
 };
+
+// The governor samples whole intervals. On a fall, keep the highest demand
+// seen during the hold. Count elapsed time even when events shorten a tick.
+struct DdrVoteWindow {
+    uint64_t lowNs;
+    unsigned peak, base;
+    int mode;
+    uint32_t cycle;
+    bool wasDark, retrying;
+
+    void lowerFailed() {
+        // One prompt retry. Persistent timeouts can spend tens of ms in
+        // the TCS poll, so require another window before trying again.
+        if (retrying) lowNs = peak = 0;
+        retrying = true;
+    }
+
+    unsigned target(unsigned current, unsigned want, unsigned cap, int newMode,
+                    uint32_t awakeCycle, bool dark, bool fast, uint64_t ns) {
+        const bool transition = cycle != awakeCycle || mode != newMode || wasDark != dark;
+        if (transition || base != current) {
+            // Never charge a long dark interval against a new lit hold.
+            if (transition) ns = 0;
+            cycle = awakeCycle;
+            mode = newMode;
+            wasDark = dark;
+            base = current;
+            lowNs = peak = 0;
+            retrying = false;
+        }
+        if (want > cap) want = cap;
+        if (dark || current > cap || want >= current) {
+            lowNs = peak = 0;
+            retrying = false;
+            return want;
+        }
+        if (want > peak) peak = want;
+        const uint64_t hold = fast ? 192000000ull : 64000000ull;
+        // A failed lower leaves 'current' unchanged. Keep the expired
+        // window for the first retry unless demand catches up.
+        if (lowNs >= hold || ns >= hold - lowNs) {
+            lowNs = hold;
+            return peak;
+        }
+        lowNs += ns;
+        return current;
+    }
+};
+
 // DCVS publishes the last completed interval. Readers never access MMIO.
 // Atomic payload and timestamp let them skip an in-progress replacement.
 struct GpuSample {

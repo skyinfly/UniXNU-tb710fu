@@ -1298,7 +1298,7 @@ void governorThread(void *, wait_result_t) {
     bool fastPoll = false;
     bool ddrInitTried = false;
     uint64_t ddrDelayNs = 0;
-    unsigned downDdr = 0;
+    TbPower::DdrVoteWindow ddrWindow = {};
     TbPower::SustainedLoad load = {};
     unsigned deepIdleTicks = 0; // consecutive windows below kDeepIdleBusyPm
     bool deepIdle = false;
@@ -1671,27 +1671,15 @@ void governorThread(void *, wait_result_t) {
                         __atomic_fetch_add(&gBwmonDdr.boosts, 1u, __ATOMIC_RELAXED);
                     }
                 }
-                if (mode == TbPower::Saver && wantDdr > 6u) wantDdr = 6u;
-                if (screenOff && wantDdr > 2u) wantDdr = 2u;
-                if ((mode != TbPower::Performance || !hotGaming) && thermalTaperPm >= 875u && wantDdr > 8u) {
-                    wantDdr = 8u;
-                }
-                // Never leave a framing window on a reduced tier: if the previous
-                // static window had already dropped the vote, framing must be able
-                // to climb back immediately (upgrade path is unconditional below).
-                if (wantDdr > gDdr.curLevel) {
-                    downDdr = 0u;
-                    sendCpuDdrVote(wantDdr);
-                } else if (wantDdr < gDdr.curLevel) {
-                    // About 192 ms during interaction and 64 ms on a quiet desktop.
-                    const unsigned holdDdr = screenOff ? 1u : (fastPoll ? 32u : 4u);
-                    if (++downDdr >= holdDdr) {
-                        downDdr = 0u;
-                        sendCpuDdrVote(wantDdr);
-                    }
-                } else {
-                    downDdr = 0u;
-                }
+                unsigned capDdr = kDdrLevels - 1u;
+                if (screenOff) capDdr = 2u;
+                else if (mode == TbPower::Saver) capDdr = 6u;
+                else if ((mode != TbPower::Performance || !hotGaming) && thermalTaperPm >= 875u)
+                    capDdr = 8u;
+                const unsigned target = ddrWindow.target(gDdr.curLevel, wantDdr, capDdr,
+                                                         mode, cycle, screenOff, fastPoll, ns);
+                if (target != gDdr.curLevel && !sendCpuDdrVote(target) && target < gDdr.curLevel)
+                    ddrWindow.lowerFailed();
             }
             IOLockUnlock(gLock);
         }
