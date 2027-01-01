@@ -334,4 +334,6 @@ extern "C" int tb710fu_power_mode(void);
 extern "C" int tb710fu_latency_policy(void);
 extern "C" bool tb710fu_a750_cpu_peer_ready(uint64_t now, uint64_t maxAge);
 extern "C" void tb710fu_interaction_started(uint64_t now);
-extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t lastSample);
+extern "C" void tb710fu_governor_policy_changed(void);
+extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t lastSample,
+                                       const uint32_t *pending = nullptr);

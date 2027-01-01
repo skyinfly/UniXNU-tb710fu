@@ -42,6 +42,8 @@ class A750WaitTests(unittest.TestCase):
         hook = replacements["    recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);\n"]
         cpu = (PACKAGE / "Tb710fuCpuFreq.cpp").read_text(encoding="utf-8")
         stamps = cpu[cpu.index("uint64_t gInteractionStart ="):cpu.index("struct sysctl_oid gPowerModeOid")]
+        stamps += cpu[cpu.index('extern "C" int tb710fu_latency_policy(void) {'):
+                      cpu.index('extern "C" void tb710fu_cpu_sleep_prepare(')]
         waits = cpu[cpu.index("// The touch and display workloops"):cpu.index("void detectCpuDomains() {")]
         start = cpu.index("    const auto &submissions = tb710fu_dcvs_sample()")
         cursor = cpu[start:cpu.index("    uint64_t winNs =", start)]
@@ -59,7 +61,7 @@ enum { AdrenoHfiSuccess, THREAD_WAITING, THREAD_UNINT, NSEC_PER_MSEC, THREAD_AWA
 uint32_t native_gpu_dcvs[4];
 bool gGraphicsLive = true;
 """, stamps, section("uint32_t gDcvsState =", "struct GpuLlccSliceState"),
-            section("static volatile uint32_t gGpuResetting", "IOReturn gpuRestartHandler"), r"""
+            section("static volatile uint32_t gGpuResetting", "static void discardDcvsHistory()"), r"""
 enum Scenario { Quiet, BeforeArm, AfterSnapshot, Enqueue, Blocked, Dark, Blank, Relight,
                 RelightBurst, BetweenPolls, Standby, Reset, Pending, Locked, Touch, Busy,
                 Forced, Hot, Display, Consecutive, NoBcl };
@@ -156,9 +158,9 @@ void thread_block(int) {
         if (s.test == BetweenPolls) { s.dark = true; burst(); s.dark = false; submit(); }
         if (s.test == Display) { ++s.now; native_adreno_display_fence_wait(); return; }
         if (s.test == Blank) s.dark = true;
-        if (s.test == Standby) gGpuSleeping = 1;
+        if (s.test == Standby) gGpuSleepCycle = 1;
         if (s.test == Reset) gGpuResetting = 1;
-        if (s.dark || gGpuSleeping || gGpuResetting) {
+        if (s.dark || (gGpuSleepCycle & 1u) || gGpuResetting) {
             burst();
             if (!gGpuResetting) native_adreno_display_fence_wait();
             assert(!s.wakes && !gDcvsDisplayWaitMach);
@@ -191,7 +193,7 @@ void check(Scenario test, unsigned second, int mode = TbPower::Balanced) {
     s.dark = test == Dark || relight;
     gInteractionStart = gDcvsDisplayWaitMach = 0;
     gDcvsIdleArmed = 0;
-    gGpuResetting = gGpuSleeping = gGpuSleepAck = 0;
+    gGpuResetting = gGpuSleepCycle = gGpuSleepAck = 0;
     gDcvsForceLevel = test == Forced ? 4u : 0;
     gDcvsBcl = test == NoBcl ? 2u : 1u;
     try { dcvsWorker(nullptr, 0); } catch (Stop &) {}

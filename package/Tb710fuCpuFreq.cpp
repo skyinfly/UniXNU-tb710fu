@@ -46,7 +46,6 @@ extern uint32_t tb710fu_cdc_dark_waits(void) __attribute__((weak_import));
 
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void);
 extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t, uint32_t, uint32_t);
-extern "C" void tb710fu_governor_policy_changed(void);
 
 namespace {
 int gPowerMode = TbPower::Balanced;
@@ -1796,7 +1795,7 @@ extern "C" void tb710fu_governor_policy_changed(void) {
     signalGovernor(gPolicyChanged, mach_absolute_time());
 }
 
-extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t lastSample) {
+extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t lastSample, const uint32_t *pending) {
     // A mode change wakes CPU and GPU even during the 6 ms active tick.
     // Keep ordinary interaction hints limited to the idle channel.
     const bool idle = ms > 6u;
@@ -1805,7 +1804,8 @@ extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t lastSample) {
         // A switch in the same counter tick as the last sample may follow
         // the mode read. Recheck after enqueue before sleeping on that edge.
         const uint64_t policy = __atomic_load_n(&gPolicyChanged, __ATOMIC_ACQUIRE);
-        if ((policy && policy >= lastSample) ||
+        if ((pending && __atomic_load_n(pending, __ATOMIC_ACQUIRE)) ||
+            (policy && policy >= lastSample) ||
             (idle && __atomic_load_n(&gInteractionStart, __ATOMIC_ACQUIRE) > lastSample))
             clear_wait(current_thread(), THREAD_AWAKENED);
         else
