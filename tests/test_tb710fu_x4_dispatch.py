@@ -41,7 +41,7 @@ int main() {
     gPerfCapLevel[d] = l.count - 1;
     constexpr uint64_t now = 100000;
     auto dispatch = [&](int cls, unsigned expected, unsigned start = 0) {
-        gCurLevelIdx[d] = start;
+        w.demand = gCurLevelIdx[d] = start;
         slot = w.voted = l.index[start];
         w.votedKHz = l.khz[start];
         writes = 0;
@@ -79,18 +79,49 @@ int main() {
     gTouchActiveCached = 0;
     gWiActiveEnd = now;
     dispatch(user, 7);
-    // Balanced mode keeps passive framing at idle knee and uses low-voltage tiers.
+    // In Balanced a short user job must receive the 35% row immediately,
+    // even without a second context switch, a frame or a quantum expiry.
     mode = TbPower::Balanced;
     gPowerMode = mode;
     gPerfModeCached = static_cast<uint32_t>(mode);
-    gFramingCached = 1;
-    dispatch(user, 4);
-    gTouchActiveCached = 1;
     dispatch(user, 7);
-    dispatch(PERFCONTROL_CLASS_UI, 11);
+    dispatch(user, 9, 9);
+    dispatch(PERFCONTROL_CLASS_UI, 4);
+    gFramingCached = 1;
+    dispatch(user, 7);
+    dispatch(PERFCONTROL_CLASS_NONUI, 0);
+    gCurBusyPm[d] = 249;
+    dispatch(user, 7);
+    gCurBusyPm[d] = 250;
+    dispatch(user, 15);
+    dispatch(PERFCONTROL_CLASS_NONUI, 0);
+    gCurBusyPm[d] = 0;
+    gTouchActiveCached = 1;
+    dispatch(user, 15);
+    dispatch(PERFCONTROL_CLASS_UI, 15);
+    dispatch(PERFCONTROL_CLASS_NONUI, 7);
+    gWiActiveEnd = now + 1;
+    dispatch(PERFCONTROL_CLASS_UI, 17);
+    for (int cls : {PERFCONTROL_CLASS_BACKGROUND, PERFCONTROL_CLASS_UTILITY})
+        dispatch(cls, 0);
+    gWiActiveEnd = now;
     gTouchActiveCached = 0;
     gFramingCached = 0;
+    gSubmitDurationAbs = 12000;
+    gSubmitStart = now - 11999;
+    dispatch(PERFCONTROL_CLASS_NONUI, 15);
+    dispatch(PERFCONTROL_CLASS_UTILITY, 0);
+    dispatch(PERFCONTROL_CLASS_BACKGROUND, 0);
+    gPowerMode = gPerfModeCached = TbPower::Saver;
+    dispatch(PERFCONTROL_CLASS_NONUI, 0);
+    gPowerMode = gPerfModeCached = TbPower::Balanced;
+    gSubmitStart = now - 12000;
+    dispatch(PERFCONTROL_CLASS_NONUI, 0);
+    gSubmitStart = now + 1;
+    dispatch(PERFCONTROL_CLASS_NONUI, 0);
+    gSubmitStart = now - 1;
     gPerfCapLevel[d] = 3;
+    dispatch(PERFCONTROL_CLASS_NONUI, 3);
     dispatch(user, 3);
     gScreenOffCached = 1;
     dispatch(user, 0);

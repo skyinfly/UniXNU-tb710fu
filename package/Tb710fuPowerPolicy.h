@@ -6,6 +6,15 @@
 namespace TbPower {
 enum Mode : int { Balanced = 0, Saver = 1, Performance = 2 };
 
+// Independent, boot-local comparisons in automatic mode. Zero selects
+// the original policy. A720 dispatch and the bright idle streak default on.
+enum LatencyOption : int {
+    A720Dispatch = 1,
+    BrightIdleStreak = 2,
+    EarlyGpuVote = 4,
+    LatencyMask = A720Dispatch | BrightIdleStreak | EarlyGpuVote
+};
+
 struct Policy {
     unsigned cpuFloorKHz[4]; // EPSS domains, not logical CPU numbers
     unsigned l3FloorKHz;
@@ -206,6 +215,35 @@ struct LitSubmissions {
     }
 };
 
+// A short submission train can finish before the busy average has risen.
+// Each consumer owns one instance. Keep the original start time, even on a
+// steady stream, and rearm only after a quiet interval. Never span a reset.
+struct SubmitStartup {
+    static constexpr uint64_t durationNs = 120000000ull;
+    static constexpr uint64_t rearmNs = 300000000ull;
+    uint64_t start, remainingNs, quietNs;
+    unsigned jobs;
+
+    unsigned update(uint64_t now, uint64_t elapsedNs, uint32_t delta, bool allowed) {
+        if (!allowed || !now || now < start) {
+            *this = {};
+            return 0;
+        }
+        remainingNs = elapsedNs >= remainingNs ? 0 : remainingNs - elapsedNs;
+        quietNs = elapsedNs >= rearmNs - quietNs ? rearmNs : quietNs + elapsedNs;
+        if (delta) {
+            if (!start || quietNs == rearmNs) {
+                start = now;
+                remainingNs = durationNs;
+                jobs = 0;
+            }
+            quietNs = 0;
+            if (remainingNs) jobs = delta >= 2u - jobs ? 2u : jobs + delta;
+        }
+        return remainingNs ? jobs : 0;
+    }
+};
+
 // Newest first. Consume each burst once so steady traffic keeps the same
 // renewal cadence.
 struct SubmitWindow {
@@ -293,6 +331,7 @@ struct GpuSample {
 extern const TbPower::GpuSample *tb710fu_dcvs_sample();
 
 extern "C" int tb710fu_power_mode(void);
+extern "C" int tb710fu_latency_policy(void);
 extern "C" bool tb710fu_a750_cpu_peer_ready(uint64_t now, uint64_t maxAge);
 extern "C" void tb710fu_interaction_started(uint64_t now);
 extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t lastSample);

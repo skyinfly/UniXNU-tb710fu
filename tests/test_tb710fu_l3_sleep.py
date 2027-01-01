@@ -37,6 +37,7 @@ struct sysctl_oid {};
 Window gDomain[kDomains], gL3;
 Levels gLevels[kDomains], gL3Levels;
 uint32_t gCapKHz, gFloorKHz, lut[kLutEntries], row, writes;
+uint64_t gSubmitStart;
 bool held, *gLock = &held;
 void IOLockLock(bool *p) { assert(!*p); *p = true; }
 void IOLockUnlock(bool *p) { assert(*p); *p = false; }
@@ -82,8 +83,11 @@ void check(std::initializer_list<unsigned> multipliers, unsigned floorMHz, unsig
     assert(gL3Levels.count == rows.size());
     gL3.voted = -1;
     writes = 0;
+    gSubmitStart = 42;
     tb710fu_cpu_sleep_prepare();
+    assert(!gSubmitStart);
     tb710fu_cpu_sleep_resume();
+    assert(!gSubmitStart);
     assert(writes == 0 && strstr(gSleepCpuReport, "l3=-1 restore=0"));
     unsigned at = 0;
     for (auto expected : rows) {

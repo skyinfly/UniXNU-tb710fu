@@ -32,12 +32,13 @@ void IOLockUnlock(IOLock *m) { assert(m->held); m->held = false; }
 struct IOSimpleLock { bool held; };
 using IOInterruptState = bool;
 using perfcontrol_class_t = int;
-enum perfcontrol_event { CONTEXT_SWITCH, IDLE };
+enum perfcontrol_event { CONTEXT_SWITCH, IDLE, QUANTUM_EXPIRY };
 enum { PERFCONTROL_CLASS_IDLE, PERFCONTROL_CLASS_BACKGROUND, PERFCONTROL_CLASS_UTILITY,
        PERFCONTROL_CLASS_NONUI, PERFCONTROL_CLASS_USER_INITIATED, PERFCONTROL_CLASS_UI,
        PERFCONTROL_CLASS_ABOVEUI, PERFCONTROL_CLASS_REALTIME, PERFCONTROL_CLASS_KERNEL };
 struct perfcontrol_thread_data {
     perfcontrol_class_t perfctl_class;
+    uint64_t thread_id = 0;
 };
 struct perfcontrol_cpu_counters {};
 """ + section("constexpr unsigned kDomains", "constexpr uint64_t kDomainBase") + section(
@@ -58,6 +59,8 @@ Levels gLevels[kDomains];
 IOSimpleLock locks[kDomains];
 unsigned slots[kDomains][3], writes, attempts;
 bool irqEnabled = true;
+bool dark = false;
+bool tb710fu_backlight_is_off() { return dark; }
 void (*beforeTry)();
 void (*insideWrite)();
 bool IOSimpleLockTryLock(IOSimpleLock *lock) {
@@ -131,6 +134,49 @@ class CpuFreqTests(unittest.TestCase):
                             str(cpp), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
 
+    def test_peer_floor_is_one_sample_not_a_fast_up(self):
+        self.run_cpp(r"""
+int main() {
+    setup(3);
+    unsigned cur = 0, down = 0;
+    assert(commitDomainVote(3, 1, 8, 12, false, 0, cur, down));
+    for (unsigned hold : {2u, 3u, 4u, 12u}) {
+        assert(commitDomainVote(3, 1, 8, hold, false, 1400000, cur, down));
+        checkVote(3, 5);
+        assert(cur == 1 && !down);
+        assert(commitDomainVote(3, 1, 8, hold, true, 0, cur, down));
+        checkVote(3, 1);
+    }
+    // A genuine fast raise between two samples still gets the full hold.
+    assert(commitDomainVote(3, 1, 8, 4, false, 1400000, cur, down));
+    assert(perfctlRaise(3, 7, TbPower::Balanced));
+    for (unsigned i = 1; i < 4; ++i) {
+        assert(!commitDomainVote(3, 1, 8, 4, true, 0, cur, down));
+        assert(cur == 7 && down == i);
+        checkVote(3, 7);
+    }
+    assert(commitDomainVote(3, 1, 8, 4, true, 0, cur, down));
+    checkVote(3, 5);
+    assert(commitDomainVote(3, 1, 2, 4, true, 1400000, cur, down));
+    checkVote(3, 2);
+    assert(gPeerRise[3] == 6 && gPerfFastUps[3] == 1);
+    // A real foreground request under a higher peer vote must outlive
+    // the peer without an extra write or a spurious fast-up count.
+    assert(commitDomainVote(3, 2, 8, 4, false, 1800000, cur, down));
+    checkVote(3, 7);
+    const unsigned before = writes;
+    gCurBusyPm[3] = 350;
+    perfcontrol_thread_data task{PERFCONTROL_CLASS_USER_INITIATED, 42};
+    perfctlCsw(CONTEXT_SWITCH, 1, 123, 0, nullptr, &task, nullptr, nullptr);
+    assert(writes == before && gPerfFastUps[3] == 1);
+    assert(commitDomainVote(3, 2, 8, 4, false, 0, cur, down));
+    checkVote(3, 6);
+    assert(cur == 6 && down == 1);
+    assert(commitDomainVote(3, 2, 2, 4, false, 0, cur, down));
+    checkVote(3, 2);
+}
+""")
+
     def test_domain_vote_arbitration(self):
         self.run_cpp(r"""
 unsigned cur, down;
@@ -190,6 +236,111 @@ int main() {
 }
 """)
 
+    def test_cold_user_dispatch_on_the_high_a720_bin(self):
+        self.run_cpp(r"""
+int main() {
+    using namespace TbPower;
+    constexpr unsigned d = 3, cpu = 3;
+    gCpuDomain[cpu] = d; // not part of the fallback mapping on all devices
+    setup(d, false);
+    const unsigned khz[] = {480000, 710400, 1497600, 1651200, 1996800,
+                            2112000, 2400000, 2600000, 2800000};
+    for (unsigned i = 0; i < 9; ++i) gLevels[d].khz[i] = khz[i];
+    initPerfLevels(d);
+    gPerfDomainReady[d] = 1;
+    gSustainedRunAbs = 8;
+    perfcontrol_thread_data user{PERFCONTROL_CLASS_USER_INITIATED, 51};
+    perfcontrol_thread_data ui{PERFCONTROL_CLASS_UI, 52};
+    unsigned cur = 0, down = 0;
+    auto dispatch = [&](perfcontrol_thread_data *t, unsigned cap = 8) {
+        commitDomainVote(d, 0, cap, 1, false, 0, cur, down);
+        checkVote(d, 0);
+        perfctlCsw(CONTEXT_SWITCH, cpu, 10, 0, nullptr, t, nullptr, nullptr);
+    };
+    dispatch(&user); checkVote(d, 5);
+    perfctlStateUpdate(QUANTUM_EXPIRY, cpu, 18, 0, &user, nullptr);
+    checkVote(d, 6);
+    dispatch(&ui); checkVote(d, 2);
+    dispatch(&user, 4); checkVote(d, 4);
+    dark = true;
+    dispatch(&user); checkVote(d, 0);
+    dark = false;
+    for (int mask = 0; mask <= LatencyMask; ++mask) {
+        gLatencyPolicy = mask;
+        dispatch(&user); checkVote(d, (mask & A720Dispatch) ? 5 : 2);
+        gCurBusyPm[d] = 600;
+        dispatch(&user); checkVote(d, 6);
+        gCurBusyPm[d] = 0;
+    }
+    gPowerMode = gPerfModeCached = Performance;
+    dispatch(&user); checkVote(d, 2);
+    gPowerMode = gPerfModeCached = Saver;
+    dispatch(&user); checkVote(d, 1);
+    // A shorter table cannot let the cold vote exceed the active row.
+    setup(d);
+    assert(gA720DispatchLevel == gBalancedForeground[d].initiated);
+}
+""")
+
+    def test_quantum_continues_only_the_current_foreground_run(self):
+        self.run_cpp(r"""
+int main() {
+    using namespace TbPower;
+    constexpr unsigned d = 2, cpu = 1;
+    constexpr uint64_t ms = 1000000ull;
+    gSustainedRunAbs = 8 * ms;
+    gCpuDomain[cpu] = d;
+    setup(d);
+    perfcontrol_thread_data user{PERFCONTROL_CLASS_USER_INITIATED, 51};
+    perfcontrol_thread_data ui{PERFCONTROL_CLASS_UI, 55};
+    unsigned cur = 0, down = 0;
+    auto start = [&](perfcontrol_thread_data *t, int mode = Balanced) {
+        gPowerMode = gPerfModeCached = mode;
+        gScreenOffCached = 0;
+        commitDomainVote(d, 0, 8, 1, false, 0, cur, down);
+        perfctlCsw(CONTEXT_SWITCH, cpu, 10*ms, 0, nullptr, t, nullptr, nullptr);
+    };
+    auto tick = [&](perfcontrol_thread_data *t, unsigned when = 20) {
+        perfctlStateUpdate(QUANTUM_EXPIRY, cpu, when*ms, 0, t, nullptr);
+    };
+    start(&user);
+    checkVote(d, 3);
+    const auto switches = gPerfCswCount[cpu].value;
+    tick(&user, 9); tick(&user, 17); tick(&ui);
+    perfctlStateUpdate(CONTEXT_SWITCH, cpu, 20*ms, 0, &user, nullptr);
+    perfctlStateUpdate(QUANTUM_EXPIRY, 5, 20*ms, 0, &user, nullptr);
+    checkVote(d, 3);
+    tick(&user);
+    checkVote(d, 6); // 75% dispatch row on sustained user-initiated work
+    assert(gPerfCswCount[cpu].value == switches && gPerfCswCount[cpu].quantumRises == 1);
+    assert(commitDomainVote(d, 0, 8, 1, false, 0, cur, down));
+    tick(&user, 30);
+    checkVote(d, 0);
+    start(&ui); tick(&ui, 18); checkVote(d, 6);
+    start(&ui, Performance); tick(&ui); checkVote(d, 6);
+    start(&ui, Saver); tick(&ui); checkVote(d, 2);
+    start(&ui); gPerfCapLevel[d] = 4; tick(&ui); checkVote(d, 4);
+    start(&user); gSleepCycle += 2; tick(&user); checkVote(d, 3);
+    start(&user); gPowerMode = Saver; tick(&user); checkVote(d, 3);
+    start(&user); gScreenOffCached = 1; tick(&user); checkVote(d, 3);
+    start(&user); dark = true; tick(&user); checkVote(d, 3);
+    start(&user); checkVote(d, 0);
+    dark = false;
+    start(&user); perfctlCsw(IDLE, cpu, 11*ms, 0, &user, nullptr, nullptr, nullptr);
+    tick(&user); checkVote(d, 3);
+    start(&user); locks[d].held = true;
+    const auto before = attempts;
+    tick(&user); locks[d].held = false; tick(&user, 30);
+    assert(attempts == before + 1); checkVote(d, 3);
+    for (int cls : {PERFCONTROL_CLASS_NONUI, PERFCONTROL_CLASS_BACKGROUND,
+                    PERFCONTROL_CLASS_UTILITY, PERFCONTROL_CLASS_IDLE}) {
+        perfcontrol_thread_data other{cls, 51};
+        start(&other); tick(&other); checkVote(d, 0);
+    }
+    assert(gPerfCswCount[cpu].quantumRises == 4);
+}
+""")
+
     def test_governor_publishes_the_first_capped_vote(self):
         self.run_cpp(r"""
 constexpr unsigned kRegEnable = 0, kRegDomainState = 0x20, kRegDcvsCtrl = 0xb0, kXoKHz = 19200;
@@ -200,6 +351,11 @@ unsigned cur[kDomains], down[kDomains], changes[kDomains], deferred;
 uint64_t mhzNs[kDomains], busyNs[kDomains];
 bool ready[kDomains];
 TbPower::CpuDomainActivity activity[kDomains];
+TbPower::SubmitStartup submitStartup{};
+uint32_t submitCycle;
+bool resetFrames;
+unsigned delta = 1;
+uint64_t t = 100;
 bool sample(uint32_t cycle, unsigned thermalTaperPm, bool screenOff) {
     constexpr int mode = TbPower::Balanced, cpuTemp = 660;
     const auto &framePolicy = TbPower::policies[mode];
@@ -221,19 +377,27 @@ int main() {
     gDomain[3].voted = -1;
     insideWrite = [] { assert(!gPerfDomainReady[3] && gPerfCapLevel[3] == 2); };
     assert(sample(0, 1000, false));
+    assert(!gSubmitStart);
     checkVote(3, 2);  // 800 MHz, no transient maximum
     assert(writes == 3 && gPerfDomainReady[3] && !governor.held);
     assert(gPerfLevels[3][TbPower::Balanced].initiated == 4);
     assert(gPerfLevels[3][TbPower::Saver].initiated == 3);
     assert(gPerfLevels[3][TbPower::Performance].initiated == 6);
     assert(sample(0, 0, false));
+    assert(gSubmitStart == t);
     checkVote(3, 8);
     assert(sample(0, 0, true));
+    assert(!gSubmitStart);
     checkVote(3, 3);  // 1000 MHz, under the 1152 MHz screen-off cap
     gSleepCycle = 2;
     assert(!sample(0, 0, false) && !governor.held);
     assert(writes == 9);
     checkVote(3, 3);
+    assert(sample(2, 0, false) && !gSubmitStart);
+    resetFrames = true;
+    assert(sample(2, 0, false) && !gSubmitStart);
+    resetFrames = false;
+    assert(sample(2, 0, false) && gSubmitStart == t);
 }
 """)
 
@@ -252,11 +416,9 @@ int sysctl_handle_int(sysctl_oid *, int *mode, int, sysctl_req *r) {
 constexpr uint64_t ms = 1000000ull;
 uint64_t stamp = ms;
 unsigned idleWakes, activeWakes, blocks, clears, timeout;
-bool dark = true;
 void (*duringEnqueue)();
 void (*beforePublish)();
 uint64_t mach_absolute_time() { return stamp; }
-bool tb710fu_backlight_is_off() { return dark; }
 void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
 void thread_wakeup(event_t e) {
     if (e == &gInteractionStart) ++idleWakes;
@@ -296,8 +458,10 @@ int main() {
     using namespace TbPower;
     setup(2);
     Governor cpu;
+    dark = true;
     sysctl_req read{};
     assert(!powerModeControl(nullptr, nullptr, 0, &read) && read.old == Balanced);
+    assert(tb710fu_balanced_idle_guard());
     assert(switchTo(3) == EINVAL && switchTo(Saver, EIO) == EIO);
     assert(!switchTo(Balanced) && !idleWakes && !activeWakes);
     // Switch during a one-second dark wait. The same tick must use the
@@ -306,6 +470,7 @@ int main() {
     cpu.sample();
     assert(timeout == 1000 && !blocks && clears == 1);
     assert(cpu.mode == Saver && cpu.interactionAbs == policies[Saver].interactionMs * ms);
+    assert(!tb710fu_balanced_idle_guard());
     assert(!cpu.frameEnd && !cpu.highFpsEnd && gPerfLevels[2][gPerfModeCached].initiated == 3);
     assert(idleWakes == 1 && activeWakes == 1 && !gInteractionStart);
     // A second worker registering after the wake observes the same edge.
@@ -326,8 +491,9 @@ int main() {
     cpu.fastPoll = false;
     cpu.sample();
     assert(cpu.mode == Balanced && gPerfLevels[2][gPerfModeCached].initiated == 4 && clears == 4);
+    assert(tb710fu_balanced_idle_guard());
     perfctlCsw(CONTEXT_SWITCH, 5, stamp, 0, nullptr, &task, nullptr, nullptr);
-    checkVote(2, 4);
+    checkVote(2, 6);
     // A same-clock-tick change cannot disappear. Ordinary touch events
     // still interrupt idle waits only, and delayed hints cannot rewind time.
     tb710fu_governor_wait(24, stamp);
@@ -366,6 +532,25 @@ int main() {
     assert(cpu.mode == Saver);
     perfctlCsw(CONTEXT_SWITCH, 5, stamp, 0, nullptr, &task, nullptr, nullptr);
     checkVote(2, 3);
+    sysctl_req options{};
+    constexpr int defaults = A720Dispatch | BrightIdleStreak;
+    assert(!latencyPolicyControl(nullptr, nullptr, 0, &options) && options.old == defaults);
+    const auto wakes = activeWakes;
+    for (int mask : {-1, 8, 15}) {
+        options.newptr = &mask;
+        assert(latencyPolicyControl(nullptr, nullptr, 0, &options) == EINVAL);
+    }
+    int value = LatencyMask;
+    options.newptr = &value;
+    options.error = EIO;
+    assert(latencyPolicyControl(nullptr, nullptr, 0, &options) == EIO);
+    assert(activeWakes == wakes && tb710fu_latency_policy() == defaults);
+    stamp += ms;
+    options.error = 0;
+    assert(!latencyPolicyControl(nullptr, nullptr, 0, &options));
+    assert(!latencyPolicyControl(nullptr, nullptr, 0, &options));
+    assert(activeWakes == wakes + 1 && tb710fu_latency_policy() == LatencyMask);
+    assert(tb710fu_power_mode() == Saver);
 }
 """)
 
