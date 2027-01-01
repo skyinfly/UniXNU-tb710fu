@@ -103,7 +103,9 @@ hardware offload handles ordinary traffic.
 - TX retains the original mbuf until a direct copy into DMA; RX copies skb
   fragments into aligned mbufs and submits batches of up to 64 frames.
 - skb clones and A-MSDU fragments share reference-counted DMA storage.
-  Copy-on-write detaches writable storage. Six reuse classes cache up to 1 MiB.
+  Copy-on-write detaches writable storage. Seven reuse classes cache up to 1 MiB.
+  The 2208-byte RX request uses a 2560-byte block. Cached pages keep their
+  address-tree nodes and remain invisible to lookups until reuse.
   A DMA allocation holds packet bytes only; its descriptor, reference counts
   and fragment table are heap memory, so a board that maps the window
   uncached pays that cost for packet bytes alone.
@@ -128,6 +130,13 @@ entries, frames dropped at the boundary). With `nw_board.diagnostics` set
 and at least 20000 frames in that time it also requests the firmware's
 receive statistics, at most once in two minutes, logged as
 `wifi: fw stats t<tag>: <word>=<value>`.
+
+## TB710FU integration
+
+The board allocator in `package/Tb710fuWifi/Tb710fuWifiDriver.cpp` backs
+the 64 MiB window. With 512 receive buffers, the 2560-byte class uses
+1.25 MiB of that window. The 512/128 ring sizes in `tools/prepare.sh`
+and the 256-packet NAPI budget are unchanged.
 
 ## sheng integration
 
